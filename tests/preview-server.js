@@ -1,0 +1,181 @@
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PORT = Number(process.env.PORT) || 4173;
+const REPO_ROOT = path.resolve(__dirname, "..");
+
+const MIME_TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".png": "image/png",
+  ".css": "text/css; charset=utf-8"
+};
+
+/**
+ * Local-only overlay injected exclusively by this dev server.
+ * Production files (index.html, css/styles.css, and js/*.js) remain untouched.
+ */
+const LOCAL_MOCK_SNIPPET = `
+<script>
+(function () {
+  "use strict";
+
+  const SCENARIOS = {
+    accepted: {
+      label: "202 Aceito",
+      run: () =>
+        new Response(
+          JSON.stringify({
+            success: true,
+            message: "Power BI accepted the refresh request."
+          }),
+          { status: 202, headers: { "Content-Type": "application/json" } }
+        )
+    },
+    serverError: {
+      label: "500 Erro",
+      run: () =>
+        new Response(
+          JSON.stringify({
+            success: false,
+            message: "Internal server error."
+          }),
+          { status: 500, headers: { "Content-Type": "application/json" } }
+        )
+    },
+    rateLimited: {
+      label: "429 Limite",
+      run: () =>
+        new Response(
+          JSON.stringify({
+            success: false,
+            message: "Too many requests."
+          }),
+          { status: 429, headers: { "Content-Type": "application/json" } }
+        )
+    },
+    networkError: {
+      label: "Falha de rede",
+      run: () => Promise.reject(new TypeError("Failed to fetch"))
+    }
+  };
+
+  let activeScenario = "accepted";
+
+  window.fetch = async function mockedFetch(url) {
+    const target = String(url);
+
+    if (target.endsWith("/api/status")) {
+      return new Response(
+        JSON.stringify({
+          service: "Saude de Valor Power BI Refresh",
+          authorized: true
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+
+    if (target.endsWith("/api/refresh")) {
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      return SCENARIOS[activeScenario].run();
+    }
+
+    throw new TypeError("Blocked non-mocked fetch in local preview: " + target);
+  };
+
+  window.addEventListener("DOMContentLoaded", () => {
+    const panel = document.createElement("aside");
+    panel.style.cssText = [
+      "position:fixed",
+      "left:12px",
+      "bottom:12px",
+      "z-index:9999",
+      "display:flex",
+      "align-items:center",
+      "gap:6px",
+      "flex-wrap:wrap",
+      "padding:8px 10px",
+      "border-radius:8px",
+      "background:rgba(17,24,39,0.92)",
+      "color:#f9fafb",
+      "font:12px/1.2 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif",
+      "box-shadow:0 4px 14px rgba(0,0,0,0.28)"
+    ].join(";");
+
+    const title = document.createElement("span");
+    title.textContent = "Mock local:";
+    title.style.fontWeight = "600";
+    panel.appendChild(title);
+
+    const buttons = new Map();
+
+    function updateSelection() {
+      for (const [key, btn] of buttons.entries()) {
+        const isActive = key === activeScenario;
+        btn.style.background = isActive ? "#10b981" : "rgba(255,255,255,0.14)";
+        btn.style.color = isActive ? "#052e16" : "#f9fafb";
+      }
+    }
+
+    for (const [key, scenario] of Object.entries(SCENARIOS)) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = scenario.label;
+      btn.style.cssText = [
+        "border:0",
+        "border-radius:5px",
+        "padding:4px 8px",
+        "cursor:pointer",
+        "font:600 12px/1.2 inherit"
+      ].join(";");
+      btn.addEventListener("click", () => {
+        activeScenario = key;
+        updateSelection();
+      });
+      buttons.set(key, btn);
+      panel.appendChild(btn);
+    }
+
+    updateSelection();
+    document.body.appendChild(panel);
+  });
+})();
+</script>
+`;
+
+const server = http.createServer((req, res) => {
+  const urlPath = (req.url || "/").split("?")[0];
+  const relativePath = urlPath === "/" ? "index.html" : urlPath.replace(/^\/+/, "");
+  const filePath = path.resolve(REPO_ROOT, relativePath);
+
+  if (!filePath.startsWith(REPO_ROOT) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("Not found");
+    return;
+  }
+
+  const ext = path.extname(filePath).toLowerCase();
+  const contentType = MIME_TYPES[ext] || "application/octet-stream";
+
+  if (relativePath === "index.html") {
+    const html = fs.readFileSync(filePath, "utf8");
+    const injected = html.replace(
+      '<script type="module" src="./js/main.js"></script>',
+      `${LOCAL_MOCK_SNIPPET}\n  <script type="module" src="./js/main.js"></script>`
+    );
+    res.writeHead(200, { "Content-Type": contentType });
+    res.end(injected);
+    return;
+  }
+
+  res.writeHead(200, { "Content-Type": contentType });
+  fs.createReadStream(filePath).pipe(res);
+});
+
+server.listen(PORT, "127.0.0.1", () => {
+  console.log(`Local visual preview running at http://127.0.0.1:${PORT}`);
+  console.log("All /api/refresh calls are mocked locally. Press Ctrl+C to stop.");
+});

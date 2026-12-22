@@ -43,6 +43,16 @@ body {
   min-width: 0;
 }
 
+.toolbar-brand-link {
+  text-decoration: none;
+  border-radius: 4px;
+}
+
+.toolbar-brand-link:focus-visible {
+  outline: 2px solid #182518;
+  outline-offset: 2px;
+}
+
 .toolbar-icon {
   display: block;
   width: 1.375rem;
@@ -362,6 +372,105 @@ main {
   color: #182518;
 }
 
+html:has(body.page-error) {
+  height: auto;
+  min-height: 100%;
+  overflow-y: auto;
+}
+
+body.page-error {
+  height: auto;
+  min-height: 100vh;
+  min-height: 100dvh;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+.error-page {
+  align-items: center;
+  justify-content: center;
+  padding: 2rem 1.25rem;
+  overflow: visible;
+}
+
+.error-card {
+  width: 100%;
+  max-width: 28rem;
+  padding: 2rem 1.75rem;
+  border-radius: 12px;
+  border: 1px solid rgba(24, 37, 24, 0.22);
+  background-color: #f9fafb;
+  color: #182518;
+  text-align: center;
+  box-shadow: 0 12px 32px rgba(24, 37, 24, 0.16);
+}
+
+.error-code {
+  display: inline-block;
+  margin: 0 0 0.875rem;
+  padding: 0.25rem 0.7rem;
+  border-radius: 999px;
+  border: 1px solid #354732;
+  background-color: #eef2ec;
+  color: #243423;
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.error-title {
+  margin: 0 0 0.625rem;
+  color: #182518;
+  font-size: 1.5rem;
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+.error-description {
+  margin: 0 0 1.5rem;
+  color: #2c3d2a;
+  font-size: 0.9375rem;
+  line-height: 1.5;
+}
+
+.error-actions {
+  display: flex;
+  justify-content: center;
+}
+
+.error-action-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 2.5rem;
+  padding: 0.55rem 1.25rem;
+  border-radius: 6px;
+  border: 1px solid #182518;
+  background-color: #243423;
+  color: #f8faf8;
+  font-size: 0.875rem;
+  font-weight: 600;
+  line-height: 1.2;
+  text-decoration: none;
+  box-shadow: 0 1px 2px rgba(24, 37, 24, 0.16);
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.error-action-primary:hover {
+  background-color: #182518;
+  color: #ffffff;
+}
+
+.error-action-primary:active {
+  transform: translateY(1px);
+}
+
+.error-action-primary:focus-visible {
+  outline: 2px solid #182518;
+  outline-offset: 2px;
+}
+
 @media (max-width: 768px) {
   .toolbar {
     padding: 0.45rem 0.75rem;
@@ -420,13 +529,30 @@ main {
     right: 0.75rem;
     max-width: none;
   }
+
+  .error-page {
+    padding: 1.25rem 0.75rem;
+  }
+
+  .error-card {
+    padding: 1.5rem 1.25rem;
+  }
+
+  .error-title {
+    font-size: 1.25rem;
+  }
+
+  .error-action-primary {
+    width: 100%;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .refresh-button,
   .reload-button,
   .refresh-status-close,
-  .refresh-quota {
+  .refresh-quota,
+  .error-action-primary {
     transition: none;
   }
 

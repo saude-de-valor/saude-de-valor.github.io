@@ -16,7 +16,7 @@ const MIME_TYPES = {
 
 /**
  * Local-only overlay injected exclusively by this dev server.
- * Production files (index.html, css/styles.css, and js/*.js) remain untouched.
+ * Production files (index.html, 404.html, css/styles.css, and js/*.js) remain untouched.
  */
 const LOCAL_MOCK_SNIPPET = `
 <script>
@@ -231,14 +231,30 @@ const LOCAL_MOCK_SNIPPET = `
 </script>
 `;
 
+const NOT_FOUND_PATH = path.join(REPO_ROOT, "404.html");
+
+function sendNotFound(res) {
+  if (fs.existsSync(NOT_FOUND_PATH)) {
+    res.writeHead(404, { "Content-Type": MIME_TYPES[".html"] });
+    fs.createReadStream(NOT_FOUND_PATH).pipe(res);
+    return;
+  }
+
+  res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+  res.end("Not found");
+}
+
 const server = http.createServer((req, res) => {
   const urlPath = (req.url || "/").split("?")[0];
   const relativePath = urlPath === "/" ? "index.html" : urlPath.replace(/^\/+/, "");
   const filePath = path.resolve(REPO_ROOT, relativePath);
 
-  if (!filePath.startsWith(REPO_ROOT) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
-    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
-    res.end("Not found");
+  if (
+    (filePath !== REPO_ROOT && !filePath.startsWith(REPO_ROOT + path.sep)) ||
+    !fs.existsSync(filePath) ||
+    fs.statSync(filePath).isDirectory()
+  ) {
+    sendNotFound(res);
     return;
   }
 

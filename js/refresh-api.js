@@ -4,7 +4,7 @@ export const REFRESH_ENDPOINT = `${API_BASE_URL}/api/refresh`;
 
 export const API_MESSAGES = {
   accepted:
-    "Solicitação enviada com sucesso. A atualização pode levar alguns minutos.",
+    'Solicitação aceita pelo Power BI. Aguarde alguns minutos para o processamento concluir e depois clique em "Recarregar relatório".',
   invalidResponse:
     "Resposta inesperada do serviço de atualização. Não foi possível confirmar se a solicitação foi aceita.",
   unauthorized:
@@ -13,7 +13,7 @@ export const API_MESSAGES = {
   conflict:
     "Já existe uma atualização em andamento. Aguarde alguns instantes e tente novamente.",
   rateLimited:
-    "Limite diário atingido. Você poderá solicitar uma nova atualização amanhã.",
+    "Limite diário de solicitações atingido. Você poderá solicitar novamente após a renovação diária.",
   uncertain:
     "Não foi possível confirmar se o Power BI aceitou a solicitação. A cota foi reservada por segurança até a próxima verificação.",
   serverError:
@@ -114,7 +114,8 @@ export function buildRefreshOutcome(statusCode, payload) {
         message: API_MESSAGES.accepted,
         accepted: true,
         persistent: false,
-        dismissible: false,
+        dismissible: true,
+        assertive: false,
         usage
       };
     }
@@ -125,6 +126,7 @@ export function buildRefreshOutcome(statusCode, payload) {
       accepted: false,
       persistent: false,
       dismissible: true,
+      assertive: false,
       usage
     };
   }
@@ -137,6 +139,7 @@ export function buildRefreshOutcome(statusCode, payload) {
         accepted: false,
         persistent: true,
         dismissible: true,
+        assertive: true,
         usage
       };
     case 403:
@@ -146,6 +149,7 @@ export function buildRefreshOutcome(statusCode, payload) {
         accepted: false,
         persistent: true,
         dismissible: true,
+        assertive: true,
         usage
       };
     case 409:
@@ -155,6 +159,7 @@ export function buildRefreshOutcome(statusCode, payload) {
         accepted: false,
         persistent: false,
         dismissible: true,
+        assertive: false,
         usage
       };
     case 429:
@@ -164,6 +169,7 @@ export function buildRefreshOutcome(statusCode, payload) {
         accepted: false,
         persistent: true,
         dismissible: true,
+        assertive: true,
         usage
       };
     case 500:
@@ -173,6 +179,7 @@ export function buildRefreshOutcome(statusCode, payload) {
         accepted: false,
         persistent: false,
         dismissible: true,
+        assertive: false,
         usage
       };
     case 503:
@@ -183,6 +190,7 @@ export function buildRefreshOutcome(statusCode, payload) {
           accepted: false,
           persistent: true,
           dismissible: true,
+          assertive: true,
           usage
         };
       }
@@ -193,6 +201,7 @@ export function buildRefreshOutcome(statusCode, payload) {
         accepted: false,
         persistent: false,
         dismissible: true,
+        assertive: false,
         usage
       };
     default:
@@ -202,6 +211,7 @@ export function buildRefreshOutcome(statusCode, payload) {
         accepted: false,
         persistent: false,
         dismissible: true,
+        assertive: false,
         usage
       };
   }
@@ -209,10 +219,12 @@ export function buildRefreshOutcome(statusCode, payload) {
 
 /**
  * Performs a single, non-blocking check against GET /api/status.
- * Returns { authorized: null, usage: null } when the service is unreachable or the payload is invalid.
+ * Returns { ok: false, authorized: null, usage: null } when the service is unreachable
+ * or the payload is invalid.
  *
  * @param {typeof fetch} [fetchFn]
  * @returns {Promise<{
+ *   ok: boolean,
  *   authorized: boolean | null,
  *   usage: ReturnType<typeof parseUsageFromPayload>
  * }>}
@@ -224,20 +236,21 @@ export async function checkServiceStatus(fetchFn = globalThis.fetch.bind(globalT
     });
 
     if (!response.ok) {
-      return { authorized: null, usage: null };
+      return { ok: false, authorized: null, usage: null };
     }
 
     const payload = await parseJsonSafely(response);
     if (!payload) {
-      return { authorized: null, usage: null };
+      return { ok: false, authorized: null, usage: null };
     }
 
     return {
+      ok: true,
       authorized: typeof payload.authorized === "boolean" ? payload.authorized : null,
       usage: parseUsageFromPayload(payload)
     };
   } catch {
-    return { authorized: null, usage: null };
+    return { ok: false, authorized: null, usage: null };
   }
 }
 
@@ -252,6 +265,7 @@ export async function checkServiceStatus(fetchFn = globalThis.fetch.bind(globalT
  *   accepted: boolean,
  *   persistent: boolean,
  *   dismissible: boolean,
+ *   assertive: boolean,
  *   usage: ReturnType<typeof parseUsageFromPayload>
  * }>}
  */
@@ -269,7 +283,8 @@ export async function requestPowerBiRefresh(fetchFn = globalThis.fetch.bind(glob
       message: API_MESSAGES.networkError,
       accepted: false,
       persistent: false,
-      dismissible: false,
+      dismissible: true,
+      assertive: false,
       usage: null
     };
   }

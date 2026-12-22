@@ -15,9 +15,13 @@ import {
   requestPowerBiRefresh
 } from "../js/refresh-api.js";
 import {
+  DEFAULT_BUTTON_LABEL,
+  UI_MESSAGES,
   buildQuotaDisplay,
   createAppController,
-  formatNextResetLabel
+  formatLimitReachedMessage,
+  formatNextResetLabel,
+  formatShortResetLabel
 } from "../js/main.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -57,6 +61,31 @@ function createMockElement(initialText = "", initialHidden = true) {
     },
     async click() {
       const handlers = listeners.get("click") || [];
+      let lastResult;
+      for (const handler of handlers) {
+        lastResult = await handler();
+      }
+      return lastResult;
+    }
+  };
+}
+
+function createMockDocument(initialVisibilityState = "visible") {
+  const listeners = new Map();
+
+  return {
+    visibilityState: initialVisibilityState,
+    addEventListener(event, handler) {
+      if (!listeners.has(event)) {
+        listeners.set(event, []);
+      }
+      listeners.get(event).push(handler);
+    },
+    async dispatchVisibilityChange(nextState) {
+      if (typeof nextState === "string") {
+        this.visibilityState = nextState;
+      }
+      const handlers = listeners.get("visibilitychange") || [];
       let lastResult;
       for (const handler of handlers) {
         lastResult = await handler();
@@ -120,17 +149,21 @@ function createMockResponse(status, body) {
 
 function setupApp(fetchFn) {
   const button = createMockElement("", false);
-  const label = createMockElement("Atualizar dados", false);
+  const label = createMockElement(DEFAULT_BUTTON_LABEL, false);
   const statusElement = createMockElement("", true);
   const statusTextElement = createMockElement("", false);
   const statusCloseButton = createMockElement("×", true);
   const reloadButton = createMockElement("Recarregar relatório", true);
   const quotaElement = createMockElement("", true);
   const quotaAvailableElement = createMockElement("", false);
+  const quotaSeparatorElement = createMockElement("·", false);
   const quotaUsedElement = createMockElement("", false);
+  const quotaMetaElement = createMockElement("", false);
   const quotaBarElement = createMockElement("", false);
   const quotaFillElement = createMockElement("", false);
+  const quotaResetElement = createMockElement("", false);
   const reportFrame = createMockIframe();
+  const documentObj = createMockDocument("visible");
   const timers = createMockTimers();
 
   const controller = createAppController({
@@ -143,9 +176,13 @@ function setupApp(fetchFn) {
     labelElement: label,
     quotaElement,
     quotaAvailableElement,
+    quotaSeparatorElement,
     quotaUsedElement,
+    quotaMetaElement,
     quotaBarElement,
     quotaFillElement,
+    quotaResetElement,
+    documentObj,
     fetchFn,
     setTimeoutFn: timers.setTimeoutFn,
     clearTimeoutFn: timers.clearTimeoutFn
@@ -160,17 +197,21 @@ function setupApp(fetchFn) {
     reloadButton,
     quotaElement,
     quotaAvailableElement,
+    quotaSeparatorElement,
     quotaUsedElement,
+    quotaMetaElement,
     quotaBarElement,
     quotaFillElement,
+    quotaResetElement,
     reportFrame,
+    documentObj,
     timers,
     controller
   };
 }
 
 describe("refresh-api.js (unit tests with mocked fetch)", () => {
-  it("handles HTTP 202 with success:true", async () => {
+  it("handles HTTP 202 with success:true as accepted (not completed) and polite", async () => {
     const calls = [];
     const outcome = await requestPowerBiRefresh(async (url, options) => {
       calls.push({ url, options });
@@ -186,10 +227,14 @@ describe("refresh-api.js (unit tests with mocked fetch)", () => {
     assert.equal(outcome.state, "success");
     assert.equal(outcome.accepted, true);
     assert.equal(outcome.persistent, false);
+    assert.equal(outcome.dismissible, true);
+    assert.equal(outcome.assertive, false);
     assert.equal(outcome.message, API_MESSAGES.accepted);
+    assert.match(outcome.message, /aceita pelo Power BI/i);
+    assert.match(outcome.message, /Recarregar relatório/);
   });
 
-  it("handles HTTP 500 server error", async () => {
+  it("handles HTTP 500 server error as recoverable polite error", async () => {
     const calls = [];
     const outcome = await requestPowerBiRefresh(async (url, options) => {
       calls.push({ url, options });
@@ -203,10 +248,12 @@ describe("refresh-api.js (unit tests with mocked fetch)", () => {
     assert.equal(outcome.state, "error");
     assert.equal(outcome.accepted, false);
     assert.equal(outcome.persistent, false);
+    assert.equal(outcome.dismissible, true);
+    assert.equal(outcome.assertive, false);
     assert.equal(outcome.message, API_MESSAGES.serverError);
   });
 
-  it("handles HTTP 429 daily limit as persistent dismissible error", async () => {
+  it("handles HTTP 429 daily limit as persistent dismissible assertive error", async () => {
     const outcome = await requestPowerBiRefresh(async () =>
       createMockResponse(429, { success: false })
     );
@@ -215,13 +262,11 @@ describe("refresh-api.js (unit tests with mocked fetch)", () => {
     assert.equal(outcome.accepted, false);
     assert.equal(outcome.persistent, true);
     assert.equal(outcome.dismissible, true);
-    assert.equal(
-      outcome.message,
-      "Limite diário atingido. Você poderá solicitar uma nova atualização amanhã."
-    );
+    assert.equal(outcome.assertive, true);
+    assert.equal(outcome.message, API_MESSAGES.rateLimited);
   });
 
-  it("handles network failures gracefully", async () => {
+  it("handles network failures gracefully as recoverable polite errors", async () => {
     const outcome = await requestPowerBiRefresh(async () => {
       throw new TypeError("Failed to fetch");
     });
@@ -229,6 +274,8 @@ describe("refresh-api.js (unit tests with mocked fetch)", () => {
     assert.equal(outcome.state, "error");
     assert.equal(outcome.accepted, false);
     assert.equal(outcome.persistent, false);
+    assert.equal(outcome.dismissible, true);
+    assert.equal(outcome.assertive, false);
     assert.equal(outcome.message, API_MESSAGES.networkError);
   });
 
@@ -241,14 +288,28 @@ describe("refresh-api.js (unit tests with mocked fetch)", () => {
     );
     assert.equal(invalidJsonOutcome.state, "error");
     assert.equal(invalidJsonOutcome.accepted, false);
+    assert.equal(invalidJsonOutcome.assertive, false);
     assert.equal(invalidJsonOutcome.message, API_MESSAGES.invalidResponse);
 
     const falseSuccessOutcome = buildRefreshOutcome(202, { success: false });
     assert.equal(falseSuccessOutcome.state, "error");
     assert.equal(falseSuccessOutcome.accepted, false);
+    assert.equal(falseSuccessOutcome.assertive, false);
   });
 
-  it("checks GET /api/status without throwing on errors", async () => {
+  it("reserves assertive flag for blocking outcomes (401, 403, 429, 503 uncertain) and keeps recoverable errors polite", () => {
+    assert.equal(buildRefreshOutcome(401, { success: false }).assertive, true);
+    assert.equal(buildRefreshOutcome(403, { success: false }).assertive, true);
+    assert.equal(buildRefreshOutcome(429, { success: false }).assertive, true);
+    assert.equal(buildRefreshOutcome(503, { success: false, uncertain: true }).assertive, true);
+
+    assert.equal(buildRefreshOutcome(409, { success: false }).assertive, false);
+    assert.equal(buildRefreshOutcome(500, { success: false }).assertive, false);
+    assert.equal(buildRefreshOutcome(503, { success: false }).assertive, false);
+    assert.equal(buildRefreshOutcome(502, { success: false }).assertive, false);
+  });
+
+  it("checks GET /api/status without throwing on errors and reports ok flag", async () => {
     const calls = [];
     const okStatus = await checkServiceStatus(async (url, options) => {
       calls.push({ url, options });
@@ -258,11 +319,20 @@ describe("refresh-api.js (unit tests with mocked fetch)", () => {
     assert.equal(calls.length, 1);
     assert.equal(calls[0].url, STATUS_ENDPOINT);
     assert.equal(calls[0].options.method, "GET");
+    assert.equal(okStatus.ok, true);
     assert.equal(okStatus.authorized, true);
+
+    const httpErrorStatus = await checkServiceStatus(async () =>
+      createMockResponse(503, { error: "Service unavailable" })
+    );
+    assert.equal(httpErrorStatus.ok, false);
+    assert.equal(httpErrorStatus.authorized, null);
+    assert.equal(httpErrorStatus.usage, null);
 
     const failedStatus = await checkServiceStatus(async () => {
       throw new TypeError("Offline");
     });
+    assert.equal(failedStatus.ok, false);
     assert.equal(failedStatus.authorized, null);
     assert.equal(failedStatus.usage, null);
   });
@@ -281,6 +351,7 @@ describe("refresh-api.js (unit tests with mocked fetch)", () => {
       })
     );
 
+    assert.equal(statusResult.ok, true);
     assert.equal(statusResult.authorized, true);
     assert.deepEqual(statusResult.usage, {
       dailyLimit: 8,
@@ -302,6 +373,7 @@ describe("refresh-api.js (unit tests with mocked fetch)", () => {
       inProgress: true
     });
     assert.equal(conflictOutcome.state, "error");
+    assert.equal(conflictOutcome.assertive, false);
     assert.equal(conflictOutcome.message, API_MESSAGES.conflict);
     assert.equal(conflictOutcome.usage.used, 4);
 
@@ -315,13 +387,14 @@ describe("refresh-api.js (unit tests with mocked fetch)", () => {
     });
     assert.equal(uncertainOutcome.state, "error");
     assert.equal(uncertainOutcome.persistent, true);
+    assert.equal(uncertainOutcome.assertive, true);
     assert.equal(uncertainOutcome.message, API_MESSAGES.uncertain);
     assert.equal(uncertainOutcome.usage.inProgress, true);
   });
 });
 
 describe("main.js integration & HTML structure (mocked)", () => {
-  it("index.html links external CSS and ES Module entrypoint with intact Power BI iframe", () => {
+  it("index.html links external CSS and ES Module entrypoint with intact Power BI iframe and refined labels", () => {
     const html = fs.readFileSync(htmlPath, "utf8");
     const apiSource = fs.readFileSync(path.join(repoRoot, "js", "refresh-api.js"), "utf8");
     const mainSource = fs.readFileSync(path.join(repoRoot, "js", "main.js"), "utf8");
@@ -331,6 +404,8 @@ describe("main.js integration & HTML structure (mocked)", () => {
     assert.doesNotMatch(html, /<style>/);
     assert.equal((html.match(/<iframe\b/g) || []).length, 1);
     assert.ok(html.includes(`src="${ORIGINAL_REPORT_URL}"`));
+    assert.match(html, /Solicitar atualização/);
+    assert.match(html, /id="refresh-quota-reset"/);
     assert.doesNotMatch(apiSource, /mock|simulate|debug/i);
     assert.doesNotMatch(mainSource, /mock|simulate|debug/i);
   });
@@ -351,6 +426,8 @@ describe("main.js integration & HTML structure (mocked)", () => {
     assert.equal(reloadButton.hidden, false);
     assert.equal(reportFrame.srcAssignments.length, 0);
     assert.equal(statusTextElement.textContent, API_MESSAGES.accepted);
+    assert.equal(statusElement.getAttribute("role"), "status");
+    assert.equal(statusElement.getAttribute("aria-live"), "polite");
 
     // 6s timer hides success message while keeping reload button visible
     timers.runAll();
@@ -363,7 +440,7 @@ describe("main.js integration & HTML structure (mocked)", () => {
     assert.equal(reportFrame.srcAssignments.length, 1);
     assert.equal(reportFrame.srcAssignments[0], ORIGINAL_REPORT_URL);
     assert.equal(reloadButton.hidden, true);
-    assert.equal(statusTextElement.textContent, "Relatório recarregado.");
+    assert.equal(statusTextElement.textContent, UI_MESSAGES.reloaded);
 
     timers.runAll();
     assert.equal(statusElement.hidden, true);
@@ -392,21 +469,35 @@ describe("main.js integration & HTML structure (mocked)", () => {
     assert.equal(button.disabled, false);
   });
 
-  it("8. displays daily usage counter, updates it after refresh and status re-check, and blocks when limit is reached", async () => {
+  it("displays daily usage counter with requests terminology and inline renewal time, updates after refresh and status re-check, and blocks when limit is reached", async () => {
     const html = fs.readFileSync(htmlPath, "utf8");
     assert.match(html, /id="refresh-quota"/);
     assert.match(html, /id="refresh-quota-available"/);
     assert.match(html, /id="refresh-quota-used"/);
     assert.match(html, /id="refresh-quota-bar"/);
     assert.match(html, /id="refresh-quota-fill"/);
+    assert.match(html, /id="refresh-quota-reset"/);
 
     assert.equal(
       formatNextResetLabel("2026-12-23T00:00:00-03:00"),
       "00:00 de 23/12 (horário de Recife)"
     );
     assert.equal(
-      buildQuotaDisplay({ dailyLimit: 8, used: 7, available: 1 }).availableText,
-      "1 disponível hoje"
+      formatShortResetLabel("2026-12-23T00:00:00-03:00"),
+      "Renova às 00:00 (Recife)"
+    );
+    assert.equal(
+      formatLimitReachedMessage("2026-12-23T00:00:00-03:00"),
+      "Limite diário de solicitações atingido. Nova cota disponível às 00:00 de 23/12 (horário de Recife)."
+    );
+    assert.equal(
+      buildQuotaDisplay({
+        dailyLimit: 8,
+        used: 7,
+        available: 1,
+        nextResetAt: "2026-12-23T00:00:00-03:00"
+      }).availableText,
+      "1 solicitação disponível"
     );
 
     let statusCallCount = 0;
@@ -422,6 +513,7 @@ describe("main.js integration & HTML structure (mocked)", () => {
       quotaUsedElement,
       quotaBarElement,
       quotaFillElement,
+      quotaResetElement,
       controller
     } = setupApp(async (url, options) => {
       if (url === STATUS_ENDPOINT && options.method === "GET") {
@@ -456,43 +548,161 @@ describe("main.js integration & HTML structure (mocked)", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    // Initial status check displays 5 available / 3 of 8 used
+    // Initial status check displays 5 available / 3 of 8 used + visible reset time
     await controller.initialize();
     assert.equal(statusCallCount, 1);
     assert.equal(quotaElement.hidden, false);
     assert.equal(quotaElement.dataset.state, "normal");
-    assert.equal(quotaAvailableElement.textContent, "5 disponíveis hoje");
+    assert.equal(quotaAvailableElement.textContent, "5 solicitações disponíveis");
     assert.equal(quotaUsedElement.textContent, "3/8 usadas");
+    assert.equal(quotaResetElement.textContent, "Renova às 00:00 (Recife)");
+    assert.equal(quotaResetElement.hidden, false);
     assert.equal(quotaBarElement.getAttribute("aria-valuenow"), "3");
     assert.equal(quotaBarElement.getAttribute("aria-valuemax"), "8");
     assert.equal(quotaFillElement.style.width, "38%");
     assert.equal(button.disabled, false);
+    assert.equal(button.getAttribute("aria-describedby"), null);
 
     // After refresh accepted, counter updates immediately to 4 available / 4 of 8 used
     await button.click();
     assert.equal(postCallCount, 1);
-    assert.equal(quotaAvailableElement.textContent, "4 disponíveis hoje");
+    assert.equal(quotaAvailableElement.textContent, "4 solicitações disponíveis");
     assert.equal(quotaUsedElement.textContent, "4/8 usadas");
     assert.equal(quotaBarElement.getAttribute("aria-valuenow"), "4");
     assert.equal(quotaFillElement.style.width, "50%");
 
-    // Re-checking status reflects server-side updates (e.g. limit reached = 8/8)
+    // Re-checking status reflects server-side updates (limit reached = 8/8)
     serverUsed = 8;
     await controller.refreshStatus();
     assert.equal(statusCallCount, 2);
     assert.equal(quotaElement.dataset.state, "exhausted");
-    assert.equal(quotaAvailableElement.textContent, "Limite diário atingido");
+    assert.equal(quotaAvailableElement.textContent, UI_MESSAGES.limitReachedBadge);
     assert.equal(quotaUsedElement.textContent, "8/8 usadas");
+    assert.equal(quotaResetElement.textContent, "Renova às 00:00 (Recife)");
     assert.equal(quotaBarElement.getAttribute("aria-valuenow"), "8");
     assert.equal(quotaFillElement.style.width, "100%");
     assert.equal(button.disabled, true);
     assert.equal(button.dataset.state, "limit-reached");
+    assert.equal(button.getAttribute("aria-describedby"), "refresh-quota");
     assert.equal(statusElement.hidden, false);
-    assert.equal(statusTextElement.textContent, API_MESSAGES.rateLimited);
+    assert.equal(statusElement.getAttribute("role"), "status");
+    assert.equal(statusElement.getAttribute("aria-live"), "polite");
+    assert.equal(
+      statusTextElement.textContent,
+      "Limite diário de solicitações atingido. Nova cota disponível às 00:00 de 23/12 (horário de Recife)."
+    );
 
-    // Clicking while limit is reached does not send another POST
+    // Explicit user attempt while limit is reached does not send POST and announces assertively
     const blockedResult = await controller.handleRefreshRequest();
     assert.equal(blockedResult, null);
     assert.equal(postCallCount, 1);
+    assert.equal(statusElement.getAttribute("role"), "alert");
+    assert.equal(statusElement.getAttribute("aria-live"), "assertive");
+  });
+
+  it("shows a single polite warning and neutral unavailable badge without fictional numbers when Worker status fails", async () => {
+    let statusCalls = 0;
+    const {
+      button,
+      statusElement,
+      statusTextElement,
+      quotaElement,
+      quotaAvailableElement,
+      quotaSeparatorElement,
+      quotaUsedElement,
+      quotaMetaElement,
+      quotaBarElement,
+      quotaResetElement,
+      timers,
+      controller
+    } = setupApp(async () => {
+      statusCalls += 1;
+      throw new TypeError("Failed to fetch");
+    });
+
+    await controller.initialize();
+    assert.equal(statusCalls, 1);
+    assert.equal(quotaElement.hidden, false);
+    assert.equal(quotaElement.dataset.state, "unavailable");
+    assert.equal(quotaAvailableElement.textContent, UI_MESSAGES.quotaUnavailableBadge);
+    assert.equal(quotaSeparatorElement.hidden, true);
+    assert.equal(quotaUsedElement.textContent, "");
+    assert.equal(quotaUsedElement.hidden, true);
+    assert.equal(quotaMetaElement.hidden, true);
+    assert.equal(quotaBarElement.hidden, true);
+    assert.equal(quotaResetElement.hidden, true);
+    assert.equal(button.disabled, false);
+
+    assert.equal(statusElement.hidden, false);
+    assert.equal(statusElement.dataset.state, "warning");
+    assert.equal(statusElement.getAttribute("role"), "status");
+    assert.equal(statusElement.getAttribute("aria-live"), "polite");
+    assert.equal(statusTextElement.textContent, UI_MESSAGES.statusUnavailable);
+
+    // After auto-hide, another failed status check must not spam duplicate warnings
+    timers.runAll();
+    assert.equal(statusElement.hidden, true);
+
+    await controller.refreshStatus();
+    assert.equal(statusCalls, 2);
+    assert.equal(statusElement.hidden, true);
+    assert.equal(quotaElement.dataset.state, "unavailable");
+  });
+
+  it("re-checks /api/status on visibilitychange and recovers automatically after day rollover", async () => {
+    let statusCalls = 0;
+    let serverUsed = 8;
+    let usageDate = "2026-12-22";
+    let nextResetAt = "2026-12-23T00:00:00-03:00";
+
+    const {
+      button,
+      statusElement,
+      quotaElement,
+      quotaAvailableElement,
+      quotaUsedElement,
+      documentObj,
+      controller
+    } = setupApp(async (url, options) => {
+      assert.equal(url, STATUS_ENDPOINT);
+      assert.equal(options.method, "GET");
+      statusCalls += 1;
+      return createMockResponse(200, {
+        service: "Saude de Valor Power BI Refresh",
+        authorized: true,
+        dailyLimit: 8,
+        used: serverUsed,
+        available: Math.max(0, 8 - serverUsed),
+        usageDate,
+        nextResetAt,
+        inProgress: false
+      });
+    });
+
+    await controller.initialize();
+    assert.equal(statusCalls, 1);
+    assert.equal(button.disabled, true);
+    assert.equal(button.dataset.state, "limit-reached");
+    assert.equal(quotaElement.dataset.state, "exhausted");
+    assert.equal(statusElement.hidden, false);
+
+    // Tab becomes hidden -> should NOT query /api/status
+    await documentObj.dispatchVisibilityChange("hidden");
+    assert.equal(statusCalls, 1);
+
+    // Day rolls over in America/Recife and user returns to the tab -> recovers automatically
+    serverUsed = 0;
+    usageDate = "2026-12-23";
+    nextResetAt = "2026-12-24T00:00:00-03:00";
+    await documentObj.dispatchVisibilityChange("visible");
+
+    assert.equal(statusCalls, 2);
+    assert.equal(button.disabled, false);
+    assert.equal(button.dataset.state, "idle");
+    assert.equal(button.getAttribute("aria-describedby"), null);
+    assert.equal(quotaElement.dataset.state, "normal");
+    assert.equal(quotaAvailableElement.textContent, "8 solicitações disponíveis");
+    assert.equal(quotaUsedElement.textContent, "0/8 usadas");
+    assert.equal(statusElement.hidden, true);
   });
 });

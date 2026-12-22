@@ -5,11 +5,18 @@ import { NOTIFICATION_DURATIONS, createNotificationManager } from "../js/notific
 
 function createMockElement(initialHidden = true) {
   const listeners = new Map();
+  const attributes = new Map();
 
   return {
     dataset: {},
     hidden: initialHidden,
     textContent: "",
+    setAttribute(name, value) {
+      attributes.set(name, String(value));
+    },
+    getAttribute(name) {
+      return attributes.has(name) ? attributes.get(name) : null;
+    },
     addEventListener(event, handler) {
       if (!listeners.has(event)) {
         listeners.set(event, []);
@@ -177,5 +184,33 @@ describe("notifications.js (unit tests)", () => {
     staleCallback();
     assert.equal(container.hidden, false);
     assert.equal(textElement.textContent, "Mensagem 2");
+  });
+
+  it("uses polite status semantics by default and reserves alert/assertive for urgent messages", () => {
+    const { container, manager } = setupManager();
+
+    manager.show({
+      state: "error",
+      message: "Erro temporário recuperável.",
+      autoHideMs: NOTIFICATION_DURATIONS.transientError,
+      dismissible: true
+    });
+    assert.equal(container.getAttribute("role"), "status");
+    assert.equal(container.getAttribute("aria-live"), "polite");
+
+    manager.show({
+      state: "error",
+      message: "Limite diário atingido.",
+      autoHideMs: NOTIFICATION_DURATIONS.persistent,
+      dismissible: true,
+      assertive: true
+    });
+    assert.equal(container.getAttribute("role"), "alert");
+    assert.equal(container.getAttribute("aria-live"), "assertive");
+
+    manager.hide();
+    assert.equal(container.hidden, true);
+    assert.equal(container.getAttribute("role"), "status");
+    assert.equal(container.getAttribute("aria-live"), "polite");
   });
 });

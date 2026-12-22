@@ -53,23 +53,40 @@ export function createNotificationManager({
     }
 
     delete container.dataset.state;
+    if (typeof container.setAttribute === "function") {
+      container.setAttribute("role", "status");
+      container.setAttribute("aria-live", "polite");
+    }
   }
 
   /**
    * Displays a notification message, replacing any currently visible one.
+   * Assertive announcements are reserved for blocking or high-priority events.
    *
    * @param {object} params
    * @param {"loading" | "success" | "error" | "warning" | "info"} params.state
    * @param {string} params.message
    * @param {number | null} [params.autoHideMs]
    * @param {boolean} [params.dismissible]
+   * @param {boolean} [params.assertive]
    */
-  function show({ state, message, autoHideMs = null, dismissible = false }) {
+  function show({
+    state,
+    message,
+    autoHideMs = null,
+    dismissible = false,
+    assertive = false
+  }) {
     clearTimer();
     activeMessageToken += 1;
     const token = activeMessageToken;
 
     container.dataset.state = state;
+
+    if (typeof container.setAttribute === "function") {
+      container.setAttribute("role", assertive ? "alert" : "status");
+      container.setAttribute("aria-live", assertive ? "assertive" : "polite");
+    }
 
     if (resolvedTextElement) {
       resolvedTextElement.textContent = message;

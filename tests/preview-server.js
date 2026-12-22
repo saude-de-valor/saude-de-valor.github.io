@@ -24,7 +24,12 @@ const LOCAL_MOCK_SNIPPET = `
   "use strict";
 
   const DAILY_LIMIT = 8;
-  let mockUsed = 3;
+  const params = new URLSearchParams(window.location.search);
+  let mockUsed = Number.isFinite(Number(params.get("used"))) && params.has("used")
+    ? Math.max(0, Math.min(DAILY_LIMIT, Number(params.get("used"))))
+    : 3;
+  let mockStatusUnavailable = params.get("status") === "unavailable";
+  const hideMockPanel = params.get("panel") === "hidden";
 
   function buildMockUsage() {
     return {
@@ -100,6 +105,9 @@ const LOCAL_MOCK_SNIPPET = `
     const target = String(url);
 
     if (target.endsWith("/api/status")) {
+      if (mockStatusUnavailable) {
+        return Promise.reject(new TypeError("Mocked Worker unavailable"));
+      }
       return new Response(
         JSON.stringify({
           service: "Saude de Valor Power BI Refresh",
@@ -111,15 +119,20 @@ const LOCAL_MOCK_SNIPPET = `
     }
 
     if (target.endsWith("/api/refresh")) {
-      await new Promise((resolve) => setTimeout(resolve, 600));
+      await new Promise((resolve) => setTimeout(resolve, 450));
       return SCENARIOS[activeScenario].run();
     }
 
     throw new TypeError("Blocked non-mocked fetch in local preview: " + target);
   };
 
+  if (hideMockPanel) {
+    return;
+  }
+
   window.addEventListener("DOMContentLoaded", () => {
     const panel = document.createElement("aside");
+    panel.id = "local-mock-panel";
     panel.style.cssText = [
       "position:fixed",
       "left:12px",
@@ -129,6 +142,7 @@ const LOCAL_MOCK_SNIPPET = `
       "align-items:center",
       "gap:6px",
       "flex-wrap:wrap",
+      "max-width:calc(100vw - 24px)",
       "padding:8px 10px",
       "border-radius:8px",
       "background:rgba(17,24,39,0.92)",
@@ -170,6 +184,45 @@ const LOCAL_MOCK_SNIPPET = `
       buttons.set(key, btn);
       panel.appendChild(btn);
     }
+
+    const presets = [
+      { label: "Normal (5/8)", href: "/?used=3" },
+      { label: "Aviso (2/8)", href: "/?used=6" },
+      { label: "Esgotado (0/8)", href: "/?used=8" },
+      { label: "Worker fora", href: "/?status=unavailable" }
+    ];
+
+    for (const preset of presets) {
+      const link = document.createElement("a");
+      link.href = preset.href;
+      link.textContent = preset.label;
+      link.style.cssText = [
+        "border-radius:5px",
+        "padding:4px 7px",
+        "background:rgba(255,255,255,0.1)",
+        "color:#e5e7eb",
+        "text-decoration:none",
+        "font:500 11px/1.2 inherit"
+      ].join(";");
+      panel.appendChild(link);
+    }
+
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.textContent = "Ocultar";
+    closeBtn.style.cssText = [
+      "border:0",
+      "border-radius:5px",
+      "padding:4px 7px",
+      "cursor:pointer",
+      "background:rgba(255,255,255,0.18)",
+      "color:#f9fafb",
+      "font:600 11px/1.2 inherit"
+    ].join(";");
+    closeBtn.addEventListener("click", () => {
+      panel.remove();
+    });
+    panel.appendChild(closeBtn);
 
     updateSelection();
     document.body.appendChild(panel);

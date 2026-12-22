@@ -17,32 +17,40 @@
       <div id="refresh-quota" class="refresh-quota" data-state="normal" hidden>
         <div class="refresh-quota-summary">
           <span id="refresh-quota-available" class="refresh-quota-available"></span>
-          <span class="refresh-quota-separator" aria-hidden="true">·</span>
+          <span id="refresh-quota-separator" class="refresh-quota-separator" aria-hidden="true">·</span>
           <span id="refresh-quota-used" class="refresh-quota-used"></span>
         </div>
-        <div
-          id="refresh-quota-bar"
-          class="refresh-quota-bar"
-          role="progressbar"
-          aria-label="Utilização diária de atualizações"
-          aria-valuemin="0"
-          aria-valuemax="8"
-          aria-valuenow="0">
-          <span id="refresh-quota-fill" class="refresh-quota-fill"></span>
+        <div id="refresh-quota-meta" class="refresh-quota-meta">
+          <div
+            id="refresh-quota-bar"
+            class="refresh-quota-bar"
+            role="progressbar"
+            aria-label="Solicitações diárias de atualização"
+            aria-valuemin="0"
+            aria-valuemax="8"
+            aria-valuenow="0">
+            <span id="refresh-quota-fill" class="refresh-quota-fill"></span>
+          </div>
+          <span id="refresh-quota-reset" class="refresh-quota-reset"></span>
         </div>
       </div>
       <div class="toolbar-buttons">
         <button id="refresh-button" type="button" class="refresh-button" data-state="idle">
           <span class="refresh-spinner" aria-hidden="true"></span>
-          <span class="refresh-button-label">Atualizar dados</span>
+          <span class="refresh-button-label">Solicitar atualização</span>
         </button>
-        <button id="reload-button" type="button" class="reload-button" hidden>
+        <button
+          id="reload-button"
+          type="button"
+          class="reload-button"
+          title="Use após aguardar alguns minutos para visualizar os dados processados pelo Power BI."
+          hidden>
           Recarregar relatório
         </button>
       </div>
     </div>
   </header>
-  <div id="refresh-status" class="refresh-status" role="status" aria-live="polite" hidden>
+  <div id="refresh-status" class="refresh-status" role="status" aria-live="polite" aria-atomic="true" hidden>
     <span id="refresh-status-text" class="refresh-status-text"></span>
     <button
       id="refresh-status-close"

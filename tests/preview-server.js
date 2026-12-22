@@ -23,17 +23,44 @@ const LOCAL_MOCK_SNIPPET = `
 (function () {
   "use strict";
 
+  const DAILY_LIMIT = 8;
+  let mockUsed = 3;
+
+  function buildMockUsage() {
+    return {
+      dailyLimit: DAILY_LIMIT,
+      used: mockUsed,
+      available: Math.max(0, DAILY_LIMIT - mockUsed),
+      usageDate: "2026-12-22",
+      nextResetAt: "2026-12-23T00:00:00-03:00",
+      inProgress: false
+    };
+  }
+
   const SCENARIOS = {
     accepted: {
       label: "202 Aceito",
-      run: () =>
-        new Response(
+      run: () => {
+        if (mockUsed >= DAILY_LIMIT) {
+          return new Response(
+            JSON.stringify({
+              success: false,
+              message: "Daily refresh limit reached.",
+              ...buildMockUsage()
+            }),
+            { status: 429, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        mockUsed += 1;
+        return new Response(
           JSON.stringify({
             success: true,
-            message: "Power BI accepted the refresh request."
+            message: "Power BI accepted the refresh request.",
+            ...buildMockUsage()
           }),
           { status: 202, headers: { "Content-Type": "application/json" } }
-        )
+        );
+      }
     },
     serverError: {
       label: "500 Erro",
@@ -41,21 +68,25 @@ const LOCAL_MOCK_SNIPPET = `
         new Response(
           JSON.stringify({
             success: false,
-            message: "Internal server error."
+            message: "Internal server error.",
+            ...buildMockUsage()
           }),
           { status: 500, headers: { "Content-Type": "application/json" } }
         )
     },
     rateLimited: {
       label: "429 Limite",
-      run: () =>
-        new Response(
+      run: () => {
+        mockUsed = DAILY_LIMIT;
+        return new Response(
           JSON.stringify({
             success: false,
-            message: "Too many requests."
+            message: "Daily refresh limit reached.",
+            ...buildMockUsage()
           }),
           { status: 429, headers: { "Content-Type": "application/json" } }
-        )
+        );
+      }
     },
     networkError: {
       label: "Falha de rede",
@@ -72,7 +103,8 @@ const LOCAL_MOCK_SNIPPET = `
       return new Response(
         JSON.stringify({
           service: "Saude de Valor Power BI Refresh",
-          authorized: true
+          authorized: true,
+          ...buildMockUsage()
         }),
         { status: 200, headers: { "Content-Type": "application/json" } }
       );

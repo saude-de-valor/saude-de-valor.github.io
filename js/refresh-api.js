@@ -10,8 +10,12 @@ export const API_MESSAGES = {
   unauthorized:
     "Não foi possível solicitar a atualização: a autorização Microsoft do serviço não está configurada ou é inválida.",
   forbidden: "Solicitação não autorizada pelo serviço de atualização.",
+  conflict:
+    "Já existe uma atualização em andamento. Aguarde alguns instantes e tente novamente.",
   rateLimited:
     "Limite diário atingido. Você poderá solicitar uma nova atualização amanhã.",
+  uncertain:
+    "Não foi possível confirmar se o Power BI aceitou a solicitação. A cota foi reservada por segurança até a próxima verificação.",
   serverError:
     "Erro interno no serviço de atualização. Tente novamente mais tarde.",
   serviceUnavailable:
@@ -41,6 +45,50 @@ export async function parseJsonSafely(response) {
 }
 
 /**
+ * Extracts and validates daily refresh usage metrics from a Worker JSON payload.
+ * Returns null when the payload does not include valid usage fields.
+ *
+ * @param {object | null} payload
+ * @returns {{
+ *   dailyLimit: number,
+ *   used: number,
+ *   available: number,
+ *   usageDate: string | null,
+ *   nextResetAt: string | null,
+ *   inProgress: boolean
+ * } | null}
+ */
+export function parseUsageFromPayload(payload) {
+  if (!payload || typeof payload !== "object") {
+    return null;
+  }
+
+  const { dailyLimit, used, available } = payload;
+  if (
+    typeof dailyLimit !== "number" ||
+    !Number.isFinite(dailyLimit) ||
+    dailyLimit <= 0 ||
+    typeof used !== "number" ||
+    !Number.isFinite(used) ||
+    used < 0 ||
+    typeof available !== "number" ||
+    !Number.isFinite(available) ||
+    available < 0
+  ) {
+    return null;
+  }
+
+  return {
+    dailyLimit,
+    used,
+    available,
+    usageDate: typeof payload.usageDate === "string" ? payload.usageDate : null,
+    nextResetAt: typeof payload.nextResetAt === "string" ? payload.nextResetAt : null,
+    inProgress: Boolean(payload.inProgress)
+  };
+}
+
+/**
  * Maps an HTTP status code and parsed JSON payload from POST /api/refresh to a predictable result.
  * Only HTTP 202 with payload.success === true is treated as an accepted refresh request.
  * HTTP 202 confirms acceptance for processing, not completion of the dataset refresh.
@@ -52,10 +100,13 @@ export async function parseJsonSafely(response) {
  *   message: string,
  *   accepted: boolean,
  *   persistent: boolean,
- *   dismissible: boolean
+ *   dismissible: boolean,
+ *   usage: ReturnType<typeof parseUsageFromPayload>
  * }}
  */
 export function buildRefreshOutcome(statusCode, payload) {
+  const usage = parseUsageFromPayload(payload);
+
   if (statusCode === 202) {
     if (payload && payload.success === true) {
       return {
@@ -63,7 +114,8 @@ export function buildRefreshOutcome(statusCode, payload) {
         message: API_MESSAGES.accepted,
         accepted: true,
         persistent: false,
-        dismissible: false
+        dismissible: false,
+        usage
       };
     }
 
@@ -72,7 +124,8 @@ export function buildRefreshOutcome(statusCode, payload) {
       message: API_MESSAGES.invalidResponse,
       accepted: false,
       persistent: false,
-      dismissible: true
+      dismissible: true,
+      usage
     };
   }
 
@@ -83,7 +136,8 @@ export function buildRefreshOutcome(statusCode, payload) {
         message: API_MESSAGES.unauthorized,
         accepted: false,
         persistent: true,
-        dismissible: true
+        dismissible: true,
+        usage
       };
     case 403:
       return {
@@ -91,7 +145,17 @@ export function buildRefreshOutcome(statusCode, payload) {
         message: API_MESSAGES.forbidden,
         accepted: false,
         persistent: true,
-        dismissible: true
+        dismissible: true,
+        usage
+      };
+    case 409:
+      return {
+        state: "error",
+        message: API_MESSAGES.conflict,
+        accepted: false,
+        persistent: false,
+        dismissible: true,
+        usage
       };
     case 429:
       return {
@@ -99,7 +163,8 @@ export function buildRefreshOutcome(statusCode, payload) {
         message: API_MESSAGES.rateLimited,
         accepted: false,
         persistent: true,
-        dismissible: true
+        dismissible: true,
+        usage
       };
     case 500:
       return {
@@ -107,15 +172,28 @@ export function buildRefreshOutcome(statusCode, payload) {
         message: API_MESSAGES.serverError,
         accepted: false,
         persistent: false,
-        dismissible: true
+        dismissible: true,
+        usage
       };
     case 503:
+      if (payload && payload.uncertain === true) {
+        return {
+          state: "error",
+          message: API_MESSAGES.uncertain,
+          accepted: false,
+          persistent: true,
+          dismissible: true,
+          usage
+        };
+      }
+
       return {
         state: "error",
         message: API_MESSAGES.serviceUnavailable,
         accepted: false,
         persistent: false,
-        dismissible: true
+        dismissible: true,
+        usage
       };
     default:
       return {
@@ -123,17 +201,21 @@ export function buildRefreshOutcome(statusCode, payload) {
         message: `Não foi possível solicitar a atualização (HTTP ${statusCode}). Tente novamente mais tarde.`,
         accepted: false,
         persistent: false,
-        dismissible: true
+        dismissible: true,
+        usage
       };
   }
 }
 
 /**
  * Performs a single, non-blocking check against GET /api/status.
- * Returns { authorized: null } when the service is unreachable or the payload is invalid.
+ * Returns { authorized: null, usage: null } when the service is unreachable or the payload is invalid.
  *
  * @param {typeof fetch} [fetchFn]
- * @returns {Promise<{ authorized: boolean | null }>}
+ * @returns {Promise<{
+ *   authorized: boolean | null,
+ *   usage: ReturnType<typeof parseUsageFromPayload>
+ * }>}
  */
 export async function checkServiceStatus(fetchFn = globalThis.fetch.bind(globalThis)) {
   try {
@@ -142,17 +224,20 @@ export async function checkServiceStatus(fetchFn = globalThis.fetch.bind(globalT
     });
 
     if (!response.ok) {
-      return { authorized: null };
+      return { authorized: null, usage: null };
     }
 
     const payload = await parseJsonSafely(response);
-    if (payload && typeof payload.authorized === "boolean") {
-      return { authorized: payload.authorized };
+    if (!payload) {
+      return { authorized: null, usage: null };
     }
 
-    return { authorized: null };
+    return {
+      authorized: typeof payload.authorized === "boolean" ? payload.authorized : null,
+      usage: parseUsageFromPayload(payload)
+    };
   } catch {
-    return { authorized: null };
+    return { authorized: null, usage: null };
   }
 }
 
@@ -166,7 +251,8 @@ export async function checkServiceStatus(fetchFn = globalThis.fetch.bind(globalT
  *   message: string,
  *   accepted: boolean,
  *   persistent: boolean,
- *   dismissible: boolean
+ *   dismissible: boolean,
+ *   usage: ReturnType<typeof parseUsageFromPayload>
  * }>}
  */
 export async function requestPowerBiRefresh(fetchFn = globalThis.fetch.bind(globalThis)) {
@@ -183,7 +269,8 @@ export async function requestPowerBiRefresh(fetchFn = globalThis.fetch.bind(glob
       message: API_MESSAGES.networkError,
       accepted: false,
       persistent: false,
-      dismissible: false
+      dismissible: false,
+      usage: null
     };
   }
 }

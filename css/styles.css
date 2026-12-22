@@ -64,9 +64,81 @@ body {
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  gap: 0.5rem;
+  gap: 0.625rem;
   flex-shrink: 0;
   margin-left: auto;
+}
+
+.refresh-quota {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 0.25rem;
+  min-height: 2.125rem;
+  padding: 0.28rem 0.65rem;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  background-color: rgba(255, 255, 255, 0.14);
+  color: #f8faf8;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.refresh-quota[hidden] {
+  display: none;
+}
+
+.refresh-quota-summary {
+  display: flex;
+  align-items: baseline;
+  gap: 0.35rem;
+  font-size: 0.75rem;
+  line-height: 1.15;
+  white-space: nowrap;
+}
+
+.refresh-quota-available {
+  font-weight: 600;
+}
+
+.refresh-quota-separator,
+.refresh-quota-used {
+  opacity: 0.9;
+}
+
+.refresh-quota-bar {
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background-color: rgba(255, 255, 255, 0.25);
+  overflow: hidden;
+}
+
+.refresh-quota-fill {
+  display: block;
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background-color: #f8faf8;
+  transition: width 0.2s ease, background-color 0.2s ease;
+}
+
+.refresh-quota[data-state="warning"] {
+  border-color: rgba(253, 230, 138, 0.65);
+  background-color: rgba(251, 191, 36, 0.16);
+}
+
+.refresh-quota[data-state="warning"] .refresh-quota-fill {
+  background-color: #fde68a;
+}
+
+.refresh-quota[data-state="exhausted"] {
+  border-color: rgba(254, 202, 202, 0.72);
+  background-color: rgba(153, 27, 27, 0.24);
+  color: #fff5f5;
+}
+
+.refresh-quota[data-state="exhausted"] .refresh-quota-fill {
+  background-color: #fecaca;
 }
 
 /* Positioned as a non-layout toast so status updates never resize the Power BI iframe. */
@@ -209,6 +281,11 @@ body {
   cursor: wait;
 }
 
+.refresh-button[data-state="limit-reached"]:disabled {
+  opacity: 0.68;
+  cursor: not-allowed;
+}
+
 .refresh-button[data-state="success"] {
   border-color: #16a34a;
   color: #166534;
@@ -300,10 +377,24 @@ main {
   .toolbar {
     padding: 0.5rem 0.75rem;
     gap: 0.5rem;
+    flex-wrap: wrap;
   }
 
   .toolbar-title {
     font-size: 0.875rem;
+  }
+
+  .toolbar-actions {
+    gap: 0.45rem;
+    flex-wrap: wrap;
+  }
+
+  .refresh-quota {
+    padding: 0.25rem 0.55rem;
+  }
+
+  .refresh-quota-summary {
+    font-size: 0.7rem;
   }
 
   .refresh-status {
@@ -323,7 +414,9 @@ main {
 @media (prefers-reduced-motion: reduce) {
   .refresh-button,
   .reload-button,
-  .refresh-status-close {
+  .refresh-status-close,
+  .refresh-quota,
+  .refresh-quota-fill {
     transition: none;
   }
 

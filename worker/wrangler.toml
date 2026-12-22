@@ -1,0 +1,8 @@
+name = "saude-de-valor-refresh"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "saude-de-valor-refresh-db"
+database_id = "8ed713d7-afcf-4ea1-9554-20cdfca40383"

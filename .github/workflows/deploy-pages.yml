@@ -21,6 +21,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: refs/heads/main
+          fetch-depth: 1
 
       - name: Assemble frontend-only artifact
         run: |

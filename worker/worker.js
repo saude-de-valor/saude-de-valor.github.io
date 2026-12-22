@@ -21,6 +21,35 @@ const RECIFE_UTC_OFFSET = "-03:00";
 // após confirmação explícita do estado no Power BI, sob exclusão mútua no D1.
 export const IN_PROGRESS_RECONCILE_DELAY_SECONDS = 30;
 
+// Limites explícitos de duração para chamadas externas dentro da janela de 30s
+// do lock/lease (8s + 10s + 6s = 24s < 30s), deixando margem operacional para
+// I/O do D1 e overhead do Worker.
+export const OAUTH_TOKEN_FETCH_TIMEOUT_MS = 8_000;
+export const POWER_BI_POST_FETCH_TIMEOUT_MS = 10_000;
+export const POWER_BI_HISTORY_FETCH_TIMEOUT_MS = 6_000;
+
+async function fetchWithTimeout(fetchFn, url, options, timeoutMs) {
+  if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return fetchFn(url, options);
+  }
+
+  if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+    const signal = AbortSignal.timeout(timeoutMs);
+    return fetchFn(url, { ...options, signal });
+  }
+
+  const controller = new AbortController();
+  const timerId = setTimeout(() => {
+    controller.abort(new DOMException("The operation timed out.", "TimeoutError"));
+  }, timeoutMs);
+
+  try {
+    return await fetchFn(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timerId);
+  }
+}
+
 function jsonResponse(data, status = 200, origin = null) {
   const headers = {
     "Content-Type": "application/json; charset=utf-8",
@@ -283,6 +312,14 @@ async function readRefreshControl(env) {
   `).first();
 }
 
+async function safeReadRefreshControl(env) {
+  try {
+    return await readRefreshControl(env);
+  } catch {
+    return null;
+  }
+}
+
 async function ensureRefreshControlRow(env, dayKey, nowSec) {
   await env.DB.prepare(`
     INSERT OR IGNORE INTO refresh_control (
@@ -398,7 +435,7 @@ async function exchangeCode(code, verifier, env, fetchFn) {
   return data;
 }
 
-async function refreshMicrosoftToken(refreshToken, env, fetchFn) {
+async function refreshMicrosoftToken(refreshToken, env, fetchFn, timeoutMs) {
   const endpoints = getMicrosoftEndpoints(env);
 
   const body = new URLSearchParams({
@@ -409,13 +446,18 @@ async function refreshMicrosoftToken(refreshToken, env, fetchFn) {
     scope: POWER_BI_API_SCOPE,
   });
 
-  const response = await fetchFn(endpoints.token, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-www-form-urlencoded",
+  const response = await fetchWithTimeout(
+    fetchFn,
+    endpoints.token,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body,
     },
-    body,
-  });
+    timeoutMs
+  );
 
   const data = await response.json();
 
@@ -460,7 +502,7 @@ async function saveRefreshToken(tokenData, env, nowFn) {
   ).run();
 }
 
-async function obtainAccessToken(tokenRecord, env, fetchFn, nowFn) {
+async function obtainAccessToken(tokenRecord, env, fetchFn, nowFn, timeoutMs) {
   const currentRefreshToken = await decryptToken(
     tokenRecord.encrypted_refresh_token,
     env
@@ -469,23 +511,26 @@ async function obtainAccessToken(tokenRecord, env, fetchFn, nowFn) {
   const tokenData = await refreshMicrosoftToken(
     currentRefreshToken,
     env,
-    fetchFn
+    fetchFn,
+    timeoutMs
   );
 
   await saveRefreshToken(tokenData, env, nowFn);
   return tokenData.access_token;
 }
 
-async function inspectLatestPowerBiRefresh(accessToken, env, fetchFn) {
+async function inspectLatestPowerBiRefresh(accessToken, env, fetchFn, timeoutMs) {
   try {
-    const response = await fetchFn(
+    const response = await fetchWithTimeout(
+      fetchFn,
       `${POWER_BI_REFRESH_URL}/${encodeURIComponent(env.DATASET_ID)}/refreshes?$top=1`,
       {
         method: "GET",
         headers: {
           "Authorization": `Bearer ${accessToken}`,
         },
-      }
+      },
+      timeoutMs
     );
 
     if (!response.ok) {
@@ -670,6 +715,7 @@ async function handleUncertainPowerBiOutcome({
   origin,
   powerBiStatus,
   requestId,
+  historyTimeoutMs,
 }) {
   // Somente tenta correlacionar com o histórico se a resposta HTTP trouxe um
   // requestId explícito desta tentativa. Na ausência de requestId (ex.: erro de
@@ -679,7 +725,8 @@ async function handleUncertainPowerBiOutcome({
     const inspection = await inspectLatestPowerBiRefresh(
       accessToken,
       env,
-      fetchFn
+      fetchFn,
+      historyTimeoutMs
     );
 
     if (
@@ -708,22 +755,30 @@ async function handleUncertainPowerBiOutcome({
         );
       }
 
-      // Já terminou (Completed/Failed/Disabled/Cancelled): mantém daily_count e libera in_progress=0.
-      const released = await releaseInProgressKeepingCount(
-        env,
-        acquired.updated_at,
-        Math.floor(nowFn() / 1000)
-      );
-      const usage = buildUsagePayload(
-        released || { ...acquired, in_progress: 0 },
-        dateInfo,
-        dailyLimit
-      );
+      // Já terminou (Completed/Failed/Disabled/Cancelled): mantém daily_count e tenta liberar in_progress=0.
+      let released = null;
+      let releaseFailed = false;
+      try {
+        released = await releaseInProgressKeepingCount(
+          env,
+          acquired.updated_at,
+          Math.floor(nowFn() / 1000)
+        );
+      } catch {
+        releaseFailed = true;
+      }
+
+      const fallbackRow =
+        released || (await safeReadRefreshControl(env)) || acquired;
+      const usage = buildUsagePayload(fallbackRow, dateInfo, dailyLimit);
+      const lockReleasePending = releaseFailed || !released;
+
       return jsonResponse(
         {
           success: true,
           confirmedViaHistory: true,
           requestId,
+          ...(lockReleasePending ? { lockReleasePending: true } : {}),
           message: "Power BI accepted the refresh request.",
           ...(powerBiStatus ? { powerBiStatus } : {}),
           ...usage,
@@ -755,7 +810,7 @@ async function handleRefresh(
   request,
   env,
   origin,
-  { fetchFn, nowFn, dailyLimit, reconcileDelaySeconds }
+  { fetchFn, nowFn, dailyLimit, reconcileDelaySeconds, timeouts }
 ) {
   if (request.method !== "POST") {
     return jsonResponse(
@@ -810,7 +865,7 @@ async function handleRefresh(
       );
 
       if (!claimed) {
-        const latestControl = await readRefreshControl(env);
+        const latestControl = await safeReadRefreshControl(env);
         const latestUsage = buildUsagePayload(
           latestControl || currentControl,
           dateInfo,
@@ -837,7 +892,8 @@ async function handleRefresh(
           tokenRecord,
           env,
           fetchFn,
-          nowFn
+          nowFn,
+          timeouts.oauthTokenMs
         );
       } catch (error) {
         return jsonResponse(
@@ -856,7 +912,8 @@ async function handleRefresh(
       const inspection = await inspectLatestPowerBiRefresh(
         prefetchedAccessToken,
         env,
-        fetchFn
+        fetchFn,
+        timeouts.powerBiHistoryMs
       );
 
       if (!inspection.verified) {
@@ -886,14 +943,36 @@ async function handleRefresh(
 
       // Power BI confirmou que nenhuma atualização está em processamento:
       // libera in_progress preservando daily_count usando o fencing token do lease.
-      const released = await releaseInProgressKeepingCount(
-        env,
-        claimed.updated_at,
-        Math.floor(nowFn() / 1000)
-      );
+      let released = null;
+      try {
+        released = await releaseInProgressKeepingCount(
+          env,
+          claimed.updated_at,
+          Math.floor(nowFn() / 1000)
+        );
+      } catch {
+        const fallbackControl = (await safeReadRefreshControl(env)) || claimed;
+        const fallbackUsage = buildUsagePayload(
+          fallbackControl,
+          dateInfo,
+          dailyLimit
+        );
+        return jsonResponse(
+          {
+            success: false,
+            uncertain: true,
+            lockReleasePending: true,
+            message:
+              "Power BI confirmed no active refresh, but the database could not release the lock safely.",
+            ...fallbackUsage,
+          },
+          503,
+          origin
+        );
+      }
 
       if (!released) {
-        const latestControl = await readRefreshControl(env);
+        const latestControl = await safeReadRefreshControl(env);
         const latestUsage = buildUsagePayload(
           latestControl || claimed,
           dateInfo,
@@ -914,15 +993,34 @@ async function handleRefresh(
       const retryNowSec = Math.floor(retryNowMs / 1000);
       const retryDateInfo = getRecifeDateInfo(retryNowMs);
 
-      acquired = await acquireRefreshSlot(
-        env,
-        retryDateInfo.dayKey,
-        retryNowSec,
-        dailyLimit
-      );
+      try {
+        acquired = await acquireRefreshSlot(
+          env,
+          retryDateInfo.dayKey,
+          retryNowSec,
+          dailyLimit
+        );
+      } catch {
+        const fallbackControl = (await safeReadRefreshControl(env)) || released;
+        const fallbackUsage = buildUsagePayload(
+          fallbackControl,
+          retryDateInfo,
+          dailyLimit
+        );
+        return jsonResponse(
+          {
+            success: false,
+            message: "Could not acquire refresh slot in the database.",
+            ...fallbackUsage,
+          },
+          503,
+          origin
+        );
+      }
 
       if (!acquired) {
-        const refreshedControl = await readRefreshControl(env);
+        const refreshedControl =
+          (await safeReadRefreshControl(env)) || released;
         const refreshedUsage = buildUsagePayload(
           refreshedControl,
           retryDateInfo,
@@ -971,19 +1069,46 @@ async function handleRefresh(
   // Etapa 1 (pré-envio ao Power BI): qualquer erro aqui tem certeza de não envio -> estorno seguro.
   if (!accessToken) {
     try {
-      accessToken = await obtainAccessToken(tokenRecord, env, fetchFn, nowFn);
-    } catch (error) {
-      const rolledBack = await rollbackReservedSlot(
+      accessToken = await obtainAccessToken(
+        tokenRecord,
         env,
-        acquired.day_key,
-        acquired.updated_at,
-        Math.floor(nowFn() / 1000)
+        fetchFn,
+        nowFn,
+        timeouts.oauthTokenMs
       );
-      const usage = buildUsagePayload(
-        rolledBack || (await readRefreshControl(env)),
-        activeDateInfo,
-        dailyLimit
-      );
+    } catch (error) {
+      let rolledBack = null;
+      let rollbackFailed = false;
+      try {
+        rolledBack = await rollbackReservedSlot(
+          env,
+          acquired.day_key,
+          acquired.updated_at,
+          Math.floor(nowFn() / 1000)
+        );
+      } catch {
+        rollbackFailed = true;
+      }
+
+      if (rollbackFailed || !rolledBack) {
+        const fallbackRow = (await safeReadRefreshControl(env)) || acquired;
+        const usage = buildUsagePayload(fallbackRow, activeDateInfo, dailyLimit);
+        return jsonResponse(
+          {
+            success: false,
+            uncertain: true,
+            rollbackFailed: true,
+            message:
+              "Microsoft token renewal failed and the database could not confirm rollback of the reserved slot.",
+            error: error.message,
+            ...usage,
+          },
+          503,
+          origin
+        );
+      }
+
+      const usage = buildUsagePayload(rolledBack, activeDateInfo, dailyLimit);
 
       return jsonResponse(
         {
@@ -997,12 +1122,13 @@ async function handleRefresh(
     }
   }
 
-  // Etapa 2: Disparo da atualização no Power BI.
+  // Etapa 2: Disparo da atualização no Power BI (com timeout inferior ao intervalo de reconciliação).
   const attemptStartedAtMs = nowFn();
   let powerBiResponse;
 
   try {
-    powerBiResponse = await fetchFn(
+    powerBiResponse = await fetchWithTimeout(
+      fetchFn,
       `${POWER_BI_REFRESH_URL}/${encodeURIComponent(env.DATASET_ID)}/refreshes`,
       {
         method: "POST",
@@ -1013,10 +1139,12 @@ async function handleRefresh(
         body: JSON.stringify({
           notifyOption: "NoNotification",
         }),
-      }
+      },
+      timeouts.powerBiPostMs
     );
   } catch {
     // Falha de rede/timeout durante o POST: sem resposta HTTP nem requestId.
+    // Interromper o fetch NÃO garante que o Power BI não recebeu o POST.
     return handleUncertainPowerBiOutcome({
       accessToken,
       acquired,
@@ -1029,6 +1157,7 @@ async function handleRefresh(
       origin,
       powerBiStatus: null,
       requestId: null,
+      historyTimeoutMs: timeouts.powerBiHistoryMs,
     });
   }
 
@@ -1041,18 +1170,24 @@ async function handleRefresh(
 
   const powerBiRequestId = extractPowerBiRequestId(powerBiResponse);
 
-  // Aceito pelo Power BI (HTTP 202 / 2xx): mantém daily_count e libera in_progress=0.
+  // Aceito pelo Power BI (HTTP 202 / 2xx): mantém daily_count e tenta liberar in_progress=0.
   if (powerBiResponse.ok) {
-    const released = await releaseInProgressKeepingCount(
-      env,
-      acquired.updated_at,
-      Math.floor(nowFn() / 1000)
-    );
-    const usage = buildUsagePayload(
-      released || { ...acquired, in_progress: 0 },
-      activeDateInfo,
-      dailyLimit
-    );
+    let released = null;
+    let releaseFailed = false;
+    try {
+      released = await releaseInProgressKeepingCount(
+        env,
+        acquired.updated_at,
+        Math.floor(nowFn() / 1000)
+      );
+    } catch {
+      releaseFailed = true;
+    }
+
+    const fallbackRow =
+      released || (await safeReadRefreshControl(env)) || acquired;
+    const usage = buildUsagePayload(fallbackRow, activeDateInfo, dailyLimit);
+    const lockReleasePending = releaseFailed || !released;
 
     return jsonResponse(
       {
@@ -1060,6 +1195,7 @@ async function handleRefresh(
         message: "Power BI accepted the refresh request.",
         powerBiStatus: powerBiResponse.status,
         ...(powerBiRequestId ? { requestId: powerBiRequestId } : {}),
+        ...(lockReleasePending ? { lockReleasePending: true } : {}),
         ...usage,
       },
       202,
@@ -1069,17 +1205,40 @@ async function handleRefresh(
 
   // Rejeição explícita 4xx do Power BI: certeza de não aceitação -> estorno seguro.
   if (powerBiResponse.status >= 400 && powerBiResponse.status < 500) {
-    const rolledBack = await rollbackReservedSlot(
-      env,
-      acquired.day_key,
-      acquired.updated_at,
-      Math.floor(nowFn() / 1000)
-    );
-    const usage = buildUsagePayload(
-      rolledBack || (await readRefreshControl(env)),
-      activeDateInfo,
-      dailyLimit
-    );
+    let rolledBack = null;
+    let rollbackFailed = false;
+    try {
+      rolledBack = await rollbackReservedSlot(
+        env,
+        acquired.day_key,
+        acquired.updated_at,
+        Math.floor(nowFn() / 1000)
+      );
+    } catch {
+      rollbackFailed = true;
+    }
+
+    if (rollbackFailed || !rolledBack) {
+      const fallbackRow = (await safeReadRefreshControl(env)) || acquired;
+      const usage = buildUsagePayload(fallbackRow, activeDateInfo, dailyLimit);
+
+      return jsonResponse(
+        {
+          success: false,
+          uncertain: true,
+          rollbackFailed: true,
+          message:
+            "Power BI rejected the refresh request, but the database could not confirm rollback of the reserved slot.",
+          powerBiStatus: powerBiResponse.status,
+          details: responseText || null,
+          ...usage,
+        },
+        503,
+        origin
+      );
+    }
+
+    const usage = buildUsagePayload(rolledBack, activeDateInfo, dailyLimit);
 
     return jsonResponse(
       {
@@ -1108,6 +1267,7 @@ async function handleRefresh(
     origin,
     powerBiStatus: powerBiResponse.status,
     requestId: powerBiRequestId,
+    historyTimeoutMs: timeouts.powerBiHistoryMs,
   });
 }
 
@@ -1136,7 +1296,14 @@ export function createWorker({
   nowFn = () => Date.now(),
   dailyLimit = DAILY_REFRESH_LIMIT,
   reconcileDelaySeconds = IN_PROGRESS_RECONCILE_DELAY_SECONDS,
+  timeouts = {},
 } = {}) {
+  const resolvedTimeouts = {
+    oauthTokenMs: timeouts.oauthTokenMs ?? OAUTH_TOKEN_FETCH_TIMEOUT_MS,
+    powerBiPostMs: timeouts.powerBiPostMs ?? POWER_BI_POST_FETCH_TIMEOUT_MS,
+    powerBiHistoryMs: timeouts.powerBiHistoryMs ?? POWER_BI_HISTORY_FETCH_TIMEOUT_MS,
+  };
+
   return {
     async fetch(request, env) {
       const url = new URL(request.url);
@@ -1164,6 +1331,7 @@ export function createWorker({
             nowFn,
             dailyLimit,
             reconcileDelaySeconds,
+            timeouts: resolvedTimeouts,
           });
         }
 

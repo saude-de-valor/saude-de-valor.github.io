@@ -8,6 +8,9 @@ import { DatabaseSync } from "node:sqlite";
 import {
   DAILY_REFRESH_LIMIT,
   IN_PROGRESS_RECONCILE_DELAY_SECONDS,
+  OAUTH_TOKEN_FETCH_TIMEOUT_MS,
+  POWER_BI_HISTORY_FETCH_TIMEOUT_MS,
+  POWER_BI_POST_FETCH_TIMEOUT_MS,
   createWorker,
   extractPowerBiRequestId,
   getRecifeDateInfo,
@@ -23,7 +26,7 @@ const schemaSql = fs.readFileSync(
 const SITE_ORIGIN = "https://saude-de-valor.github.io";
 const TEST_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString("base64");
 
-function createTestD1() {
+function createTestD1({ onQuery } = {}) {
   const sqlite = new DatabaseSync(":memory:");
   sqlite.exec(schemaSql);
 
@@ -38,11 +41,29 @@ function createTestD1() {
           return statement;
         },
         async first() {
+          if (onQuery) {
+            const override = onQuery({ sql, method: "first", params: boundParams });
+            if (override !== undefined) {
+              if (override instanceof Error) {
+                throw override;
+              }
+              return override;
+            }
+          }
           const stmt = sqlite.prepare(sql);
           const row = stmt.get(...boundParams);
           return row === undefined ? null : { ...row };
         },
         async run() {
+          if (onQuery) {
+            const override = onQuery({ sql, method: "run", params: boundParams });
+            if (override !== undefined) {
+              if (override instanceof Error) {
+                throw override;
+              }
+              return override;
+            }
+          }
           const stmt = sqlite.prepare(sql);
           const info = stmt.run(...boundParams);
           return {
@@ -58,6 +79,23 @@ function createTestD1() {
       return statement;
     }
   };
+}
+
+function waitUntilAborted(signal) {
+  return new Promise((_, reject) => {
+    assert.ok(signal, "Expected an AbortSignal to be passed to fetch");
+    if (signal.aborted) {
+      reject(signal.reason || new DOMException("The operation was aborted.", "AbortError"));
+      return;
+    }
+    signal.addEventListener(
+      "abort",
+      () => {
+        reject(signal.reason || new DOMException("The operation was aborted.", "AbortError"));
+      },
+      { once: true }
+    );
+  });
 }
 
 function createTestEnv(db) {
@@ -988,5 +1026,346 @@ describe("Cloudflare Worker — daily refresh counter & D1 refresh_control", () 
     assert.match(workflowYaml, /cp -R js _site\/js/);
     assert.match(workflowYaml, /test ! -e _site\/worker/);
     assert.match(workflowYaml, /path:\s*_site/);
+  });
+
+  it("H-01a: keeps cumulative external fetch timeouts strictly below IN_PROGRESS_RECONCILE_DELAY_SECONDS", () => {
+    const worstCaseExternalMs =
+      OAUTH_TOKEN_FETCH_TIMEOUT_MS +
+      POWER_BI_POST_FETCH_TIMEOUT_MS +
+      POWER_BI_HISTORY_FETCH_TIMEOUT_MS;
+
+    assert.ok(OAUTH_TOKEN_FETCH_TIMEOUT_MS > 0);
+    assert.ok(POWER_BI_POST_FETCH_TIMEOUT_MS > 0);
+    assert.ok(POWER_BI_HISTORY_FETCH_TIMEOUT_MS > 0);
+    assert.ok(
+      worstCaseExternalMs < IN_PROGRESS_RECONCILE_DELAY_SECONDS * 1000,
+      `Expected ${worstCaseExternalMs}ms < ${IN_PROGRESS_RECONCILE_DELAY_SECONDS * 1000}ms`
+    );
+  });
+
+  it("H-01b: aborts slow Power BI POST via AbortSignal timeout, keeps uncertain state locked, and blocks concurrent POST", async () => {
+    const db = createTestD1();
+    const env = createTestEnv(db);
+    let powerBiPostCalls = 0;
+    let sawSignal = false;
+    let postStartedResolve;
+    const postStarted = new Promise((resolve) => {
+      postStartedResolve = resolve;
+    });
+
+    const { fetchFn } = createMockUpstreamFetch({
+      onPowerBiPost: (_url, options) => {
+        powerBiPostCalls += 1;
+        sawSignal = Boolean(options && options.signal);
+        postStartedResolve();
+        return waitUntilAborted(options && options.signal);
+      }
+    });
+
+    const nowMs = Date.parse("2026-12-22T15:00:00Z");
+    const worker = createWorker({
+      fetchFn,
+      nowFn: () => nowMs,
+      timeouts: {
+        oauthTokenMs: 200,
+        powerBiPostMs: 40,
+        powerBiHistoryMs: 200
+      }
+    });
+
+    await authorizeThroughOAuth(worker, env);
+
+    const firstPromise = requestRefresh(worker, env);
+    await postStarted;
+
+    // Concurrent request while the first POST is still waiting MUST receive 409 and NOT send a second POST
+    const concurrentRes = await requestRefresh(worker, env);
+    assert.equal(concurrentRes.status, 409);
+    assert.equal(powerBiPostCalls, 1);
+
+    const firstRes = await firstPromise;
+    assert.equal(sawSignal, true);
+    assert.equal(firstRes.status, 503);
+    const firstBody = await firstRes.json();
+    assert.equal(firstBody.success, false);
+    assert.equal(firstBody.uncertain, true);
+    // Timeout on POST does NOT guarantee Power BI ignored it -> slot remains reserved and in_progress stays 1
+    assert.equal(firstBody.used, 1);
+    assert.equal(firstBody.available, 7);
+    assert.equal(firstBody.inProgress, true);
+
+    // Another attempt immediately after timeout MUST NOT send a new POST without safe reconciliation
+    const immediateRetryRes = await requestRefresh(worker, env);
+    assert.equal(immediateRetryRes.status, 409);
+    assert.equal(powerBiPostCalls, 1);
+  });
+
+  it("H-01c: aborts slow OAuth token renewal before Power BI POST, rolls back slot safely, and blocks concurrent attempts", async () => {
+    const db = createTestD1();
+    const env = createTestEnv(db);
+    let tokenCalls = 0;
+    let powerBiPostCalls = 0;
+    let tokenStartedResolve;
+    const tokenStarted = new Promise((resolve) => {
+      tokenStartedResolve = resolve;
+    });
+
+    const { fetchFn } = createMockUpstreamFetch({
+      onTokenRefresh: (_url, options) => {
+        tokenCalls += 1;
+        tokenStartedResolve();
+        return waitUntilAborted(options && options.signal);
+      },
+      onPowerBiPost: () => {
+        powerBiPostCalls += 1;
+        return new Response("", { status: 202 });
+      }
+    });
+
+    const nowMs = Date.parse("2026-12-22T15:00:00Z");
+    const worker = createWorker({
+      fetchFn,
+      nowFn: () => nowMs,
+      timeouts: {
+        oauthTokenMs: 40,
+        powerBiPostMs: 200,
+        powerBiHistoryMs: 200
+      }
+    });
+
+    await authorizeThroughOAuth(worker, env);
+
+    const firstPromise = requestRefresh(worker, env);
+    await tokenStarted;
+
+    // Concurrent request while token renewal is in flight must get 409 without renewing token again
+    const concurrentRes = await requestRefresh(worker, env);
+    assert.equal(concurrentRes.status, 409);
+    assert.equal(tokenCalls, 1);
+
+    const firstRes = await firstPromise;
+    assert.equal(firstRes.status, 500);
+    const firstBody = await firstRes.json();
+    assert.equal(firstBody.success, false);
+    // Pre-Power BI timeout -> guaranteed not sent -> slot rolled back and lock released
+    assert.equal(firstBody.used, 0);
+    assert.equal(firstBody.available, 8);
+    assert.equal(firstBody.inProgress, false);
+    assert.equal(powerBiPostCalls, 0);
+  });
+
+  it("H-01d: aborts slow Power BI history inspection during reconciliation via AbortSignal and keeps lock intact", async () => {
+    const db = createTestD1();
+    const env = createTestEnv(db);
+    let currentNowMs = Date.parse("2026-12-22T15:00:00Z");
+    let historyCalls = 0;
+    let powerBiPostCalls = 0;
+    let historyStartedResolve;
+    const historyStarted = new Promise((resolve) => {
+      historyStartedResolve = resolve;
+    });
+
+    const { fetchFn } = createMockUpstreamFetch({
+      onPowerBiHistory: (_url, options) => {
+        historyCalls += 1;
+        historyStartedResolve();
+        return waitUntilAborted(options && options.signal);
+      },
+      onPowerBiPost: () => {
+        powerBiPostCalls += 1;
+        return new Response("", { status: 202 });
+      }
+    });
+
+    const worker = createWorker({
+      fetchFn,
+      nowFn: () => currentNowMs,
+      timeouts: {
+        oauthTokenMs: 200,
+        powerBiPostMs: 200,
+        powerBiHistoryMs: 40
+      }
+    });
+
+    await authorizeThroughOAuth(worker, env);
+
+    db.sqlite
+      .prepare(
+        "INSERT INTO refresh_control (id, day_key, daily_count, in_progress, updated_at) VALUES (1, '2026-12-22', 2, 1, ?)"
+      )
+      .run(Math.floor(currentNowMs / 1000));
+
+    currentNowMs += 60 * 1000;
+    const reconcilePromise = requestRefresh(worker, env);
+    await historyStarted;
+
+    // Concurrent attempt while reconciliation history check is pending must get 409
+    const concurrentRes = await requestRefresh(worker, env);
+    assert.equal(concurrentRes.status, 409);
+    assert.equal(historyCalls, 1);
+
+    const reconcileRes = await reconcilePromise;
+    assert.equal(reconcileRes.status, 503);
+    const reconcileBody = await reconcileRes.json();
+    assert.equal(reconcileBody.success, false);
+    assert.equal(reconcileBody.used, 2);
+    assert.equal(reconcileBody.available, 6);
+    assert.equal(reconcileBody.inProgress, true);
+    assert.equal(powerBiPostCalls, 0);
+  });
+
+  it("M-03a: preserves reserved slot and exposes state inconsistency when D1 rollback fails after Power BI 4xx", async () => {
+    let failRollback = true;
+    const db = createTestD1({
+      onQuery({ sql }) {
+        if (failRollback && sql.includes("daily_count - 1")) {
+          return new Error("D1 write timeout during rollback");
+        }
+        return undefined;
+      }
+    });
+    const env = createTestEnv(db);
+    const { fetchFn } = createMockUpstreamFetch({
+      onPowerBiPost: () => createJsonResponse({ error: "BadRequest" }, 400)
+    });
+
+    const nowMs = Date.parse("2026-12-22T15:00:00Z");
+    const worker = createWorker({ fetchFn, nowFn: () => nowMs });
+    await authorizeThroughOAuth(worker, env);
+
+    const res = await requestRefresh(worker, env);
+    assert.equal(res.status, 503);
+    const body = await res.json();
+    assert.equal(body.success, false);
+    assert.equal(body.uncertain, true);
+    assert.equal(body.rollbackFailed, true);
+    assert.equal(body.powerBiStatus, 400);
+    // Must NOT report used: 0 or hide inconsistency!
+    assert.equal(body.used, 1);
+    assert.equal(body.available, 7);
+    assert.equal(body.inProgress, true);
+
+    failRollback = false;
+    const statusBody = await (await requestStatus(worker, env)).json();
+    assert.equal(statusBody.used, 1);
+    assert.equal(statusBody.available, 7);
+    assert.equal(statusBody.inProgress, true);
+  });
+
+  it("M-03b: preserves reserved slot and exposes inconsistency when D1 rollback fails after OAuth token error", async () => {
+    const db = createTestD1({
+      onQuery({ sql }) {
+        if (sql.includes("daily_count - 1")) {
+          return new Error("D1 unavailable during rollback");
+        }
+        return undefined;
+      }
+    });
+    const env = createTestEnv(db);
+    const { fetchFn } = createMockUpstreamFetch({
+      onTokenRefresh: () => createJsonResponse({ error: "invalid_grant" }, 400)
+    });
+
+    const nowMs = Date.parse("2026-12-22T15:00:00Z");
+    const worker = createWorker({ fetchFn, nowFn: () => nowMs });
+    await authorizeThroughOAuth(worker, env);
+
+    const res = await requestRefresh(worker, env);
+    assert.equal(res.status, 503);
+    const body = await res.json();
+    assert.equal(body.success, false);
+    assert.equal(body.uncertain, true);
+    assert.equal(body.rollbackFailed, true);
+    // Slot preserved conservatively and lock not indiscriminately cleared
+    assert.equal(body.used, 1);
+    assert.equal(body.available, 7);
+    assert.equal(body.inProgress, true);
+  });
+
+  it("M-03c: keeps 202 accepted count and reports lockReleasePending=true when D1 release fails after Power BI 202", async () => {
+    let failRelease = true;
+    const db = createTestD1({
+      onQuery({ sql }) {
+        if (failRelease && /SET\s+in_progress\s*=\s*0/i.test(sql)) {
+          return new Error("D1 write failure during lock release");
+        }
+        return undefined;
+      }
+    });
+    const env = createTestEnv(db);
+    const { fetchFn } = createMockUpstreamFetch();
+
+    const nowMs = Date.parse("2026-12-22T15:00:00Z");
+    const worker = createWorker({ fetchFn, nowFn: () => nowMs });
+    await authorizeThroughOAuth(worker, env);
+
+    const res = await requestRefresh(worker, env);
+    assert.equal(res.status, 202);
+    const body = await res.json();
+    assert.equal(body.success, true);
+    assert.equal(body.lockReleasePending, true);
+    // Must accurately report the reserved count (1) and honestly report inProgress: true
+    assert.equal(body.used, 1);
+    assert.equal(body.available, 7);
+    assert.equal(body.inProgress, true);
+
+    failRelease = false;
+    const statusBody = await (await requestStatus(worker, env)).json();
+    assert.equal(statusBody.used, 1);
+    assert.equal(statusBody.inProgress, true);
+  });
+
+  it("M-03d: aborts reconciliation safely when D1 lock release throws after Power BI confirms completion", async () => {
+    let powerBiPostCalls = 0;
+    const db = createTestD1({
+      onQuery({ sql }) {
+        if (/SET\s+in_progress\s*=\s*0/i.test(sql)) {
+          return new Error("D1 transient failure on release");
+        }
+        return undefined;
+      }
+    });
+    const env = createTestEnv(db);
+    let currentNowMs = Date.parse("2026-12-22T15:00:00Z");
+
+    const { fetchFn } = createMockUpstreamFetch({
+      onPowerBiHistory: () =>
+        createJsonResponse({
+          value: [
+            {
+              requestId: "req-done",
+              refreshType: "ViaApi",
+              startTime: "2026-12-22T15:00:00.000Z",
+              endTime: "2026-12-22T15:02:00.000Z",
+              status: "Completed"
+            }
+          ]
+        }),
+      onPowerBiPost: () => {
+        powerBiPostCalls += 1;
+        return new Response("", { status: 202 });
+      }
+    });
+
+    const worker = createWorker({ fetchFn, nowFn: () => currentNowMs });
+    await authorizeThroughOAuth(worker, env);
+
+    db.sqlite
+      .prepare(
+        "INSERT INTO refresh_control (id, day_key, daily_count, in_progress, updated_at) VALUES (1, '2026-12-22', 3, 1, ?)"
+      )
+      .run(Math.floor(currentNowMs / 1000));
+
+    currentNowMs += 60 * 1000;
+    const res = await requestRefresh(worker, env);
+    assert.equal(res.status, 503);
+    const body = await res.json();
+    assert.equal(body.success, false);
+    assert.equal(body.uncertain, true);
+    assert.equal(body.lockReleasePending, true);
+    assert.equal(body.used, 3);
+    assert.equal(body.available, 5);
+    assert.equal(body.inProgress, true);
+    assert.equal(powerBiPostCalls, 0);
   });
 });

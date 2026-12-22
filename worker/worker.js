@@ -16,11 +16,10 @@ export const DAILY_REFRESH_LIMIT = 8;
 export const REFERENCE_TIMEZONE = "America/Recife";
 const RECIFE_UTC_OFFSET = "-03:00";
 
-// Debounce mínimo (em segundos) antes de consultar o histórico do Power BI para
-// reconciliar um lock in_progress=1. NÃO libera automaticamente por tempo:
-// a liberação só ocorre após confirmação explícita do estado no Power BI.
+// Debounce mínimo (em segundos) entre tentativas de reconciliação de um lock
+// in_progress=1. NÃO libera automaticamente por tempo: a liberação só ocorre
+// após confirmação explícita do estado no Power BI, sob exclusão mútua no D1.
 export const IN_PROGRESS_RECONCILE_DELAY_SECONDS = 30;
-const HISTORY_MATCH_SKEW_MS = 15_000;
 
 function jsonResponse(data, status = 200, origin = null) {
   const headers = {
@@ -221,17 +220,59 @@ function isPowerBiRefreshActive(entry) {
   return !entry.endTime;
 }
 
-function isRefreshMatchingAttempt(entry, attemptStartedAtMs) {
-  if (!entry || typeof entry.startTime !== "string") {
+export function extractPowerBiRequestId(response) {
+  if (!response || !response.headers || typeof response.headers.get !== "function") {
+    return null;
+  }
+
+  const directId =
+    response.headers.get("requestid") ||
+    response.headers.get("x-ms-request-id");
+  if (typeof directId === "string" && directId.trim()) {
+    return directId.trim().toLowerCase();
+  }
+
+  const location = response.headers.get("location");
+  if (typeof location === "string" && location.trim()) {
+    const match = location.trim().match(/\/refreshes\/([^/?#]+)$/i);
+    if (match && match[1]) {
+      return match[1].trim().toLowerCase();
+    }
+  }
+
+  return null;
+}
+
+export function isRefreshMatchingAttempt(
+  entry,
+  { attemptStartedAtMs, requestId = null }
+) {
+  if (!entry || typeof entry !== "object") {
+    return false;
+  }
+
+  // Nunca considerar uma atualização iniciada antes da tentativa atual
+  // como confirmação desta tentativa (sem janela retroativa de tolerância).
+  if (typeof entry.startTime !== "string") {
     return false;
   }
 
   const parsedStart = Date.parse(entry.startTime);
-  if (Number.isNaN(parsedStart)) {
+  if (Number.isNaN(parsedStart) || parsedStart < attemptStartedAtMs) {
     return false;
   }
 
-  return parsedStart >= attemptStartedAtMs - HISTORY_MATCH_SKEW_MS;
+  // Sem requestId retornado pela API nesta tentativa e correspondente ao histórico,
+  // não há correlação inequívoca: manter comportamento conservador.
+  if (typeof requestId !== "string" || !requestId.trim()) {
+    return false;
+  }
+
+  if (typeof entry.requestId !== "string" || !entry.requestId.trim()) {
+    return false;
+  }
+
+  return entry.requestId.trim().toLowerCase() === requestId.trim().toLowerCase();
 }
 
 async function readRefreshControl(env) {
@@ -269,6 +310,25 @@ async function acquireRefreshSlot(env, dayKey, nowSec, dailyLimit) {
     RETURNING day_key, daily_count, in_progress, updated_at
   `)
     .bind(dayKey, dayKey, nowSec, dayKey, dailyLimit)
+    .first();
+}
+
+async function claimReconciliationLease(
+  env,
+  expectedUpdatedAt,
+  nowSec,
+  reconcileDelaySeconds
+) {
+  return env.DB.prepare(`
+    UPDATE refresh_control
+    SET updated_at = ?
+    WHERE id = 1
+      AND in_progress = 1
+      AND updated_at = ?
+      AND (? - updated_at) >= ?
+    RETURNING day_key, daily_count, in_progress, updated_at
+  `)
+    .bind(nowSec, expectedUpdatedAt, nowSec, reconcileDelaySeconds)
     .first();
 }
 
@@ -609,46 +669,61 @@ async function handleUncertainPowerBiOutcome({
   nowFn,
   origin,
   powerBiStatus,
-  responseText,
-  deliveryUncertain,
+  requestId,
 }) {
-  const inspection = await inspectLatestPowerBiRefresh(
-    accessToken,
-    env,
-    fetchFn
-  );
-
-  // Caso 1: Não foi possível consultar o histórico do Power BI.
-  // Tratamento conservador: mantém a vaga reservada e in_progress=1.
-  if (!inspection.verified) {
-    const usage = buildUsagePayload(acquired, dateInfo, dailyLimit);
-    return jsonResponse(
-      {
-        success: false,
-        uncertain: true,
-        message:
-          "Could not confirm whether Power BI accepted the refresh request. The slot remains reserved until status is verified.",
-        ...(powerBiStatus ? { powerBiStatus } : {}),
-        ...usage,
-      },
-      503,
-      origin
+  // Somente tenta correlacionar com o histórico se a resposta HTTP trouxe um
+  // requestId explícito desta tentativa. Na ausência de requestId (ex.: erro de
+  // rede/timeout ou 5xx sem identificador), não há correlação segura e o
+  // histórico não pode ser presumido imediatamente consistente.
+  if (requestId) {
+    const inspection = await inspectLatestPowerBiRefresh(
+      accessToken,
+      env,
+      fetchFn
     );
-  }
 
-  const latest = inspection.latest;
-  const active = isPowerBiRefreshActive(latest);
-  const matched = isRefreshMatchingAttempt(latest, attemptStartedAtMs);
+    if (
+      inspection.verified &&
+      isRefreshMatchingAttempt(inspection.latest, {
+        attemptStartedAtMs,
+        requestId,
+      })
+    ) {
+      const active = isPowerBiRefreshActive(inspection.latest);
 
-  // Caso 2: O histórico confirmou que o Power BI aceitou esta solicitação.
-  if (matched) {
-    if (active) {
-      // Ainda em processamento no Power BI: mantém daily_count e in_progress=1.
-      const usage = buildUsagePayload(acquired, dateInfo, dailyLimit);
+      if (active) {
+        // Ainda em processamento no Power BI: mantém daily_count e in_progress=1.
+        const usage = buildUsagePayload(acquired, dateInfo, dailyLimit);
+        return jsonResponse(
+          {
+            success: true,
+            confirmedViaHistory: true,
+            requestId,
+            message: "Power BI accepted the refresh request.",
+            ...(powerBiStatus ? { powerBiStatus } : {}),
+            ...usage,
+          },
+          202,
+          origin
+        );
+      }
+
+      // Já terminou (Completed/Failed/Disabled/Cancelled): mantém daily_count e libera in_progress=0.
+      const released = await releaseInProgressKeepingCount(
+        env,
+        acquired.updated_at,
+        Math.floor(nowFn() / 1000)
+      );
+      const usage = buildUsagePayload(
+        released || { ...acquired, in_progress: 0 },
+        dateInfo,
+        dailyLimit
+      );
       return jsonResponse(
         {
           success: true,
           confirmedViaHistory: true,
+          requestId,
           message: "Power BI accepted the refresh request.",
           ...(powerBiStatus ? { powerBiStatus } : {}),
           ...usage,
@@ -657,82 +732,21 @@ async function handleUncertainPowerBiOutcome({
         origin
       );
     }
-
-    // Já terminou (Completed/Failed/Disabled): mantém daily_count e libera in_progress=0.
-    const released = await releaseInProgressKeepingCount(
-      env,
-      acquired.updated_at,
-      Math.floor(nowFn() / 1000)
-    );
-    const usage = buildUsagePayload(released || { ...acquired, in_progress: 0 }, dateInfo, dailyLimit);
-    return jsonResponse(
-      {
-        success: true,
-        confirmedViaHistory: true,
-        message: "Power BI accepted the refresh request.",
-        ...(powerBiStatus ? { powerBiStatus } : {}),
-        ...usage,
-      },
-      202,
-      origin
-    );
   }
 
-  // Caso 3: Há outra atualização ativa em andamento no Power BI.
-  // Não libera in_progress nem estorna conservadoramente.
-  if (active) {
-    const usage = buildUsagePayload(acquired, dateInfo, dailyLimit);
-    return jsonResponse(
-      {
-        success: false,
-        uncertain: true,
-        message:
-          "Power BI currently has a refresh in progress and could not confirm this request.",
-        ...(powerBiStatus ? { powerBiStatus } : {}),
-        ...usage,
-      },
-      503,
-      origin
-    );
-  }
-
-  // Caso 4: Erro de entrega incerta (rede/timeout/504) onde o histórico imediato
-  // ainda não registrou a solicitação — não liberar vaga que pode ter sido aceita.
-  if (deliveryUncertain) {
-    const usage = buildUsagePayload(acquired, dateInfo, dailyLimit);
-    return jsonResponse(
-      {
-        success: false,
-        uncertain: true,
-        message:
-          "Communication with Power BI was interrupted before confirmation. The slot remains reserved until status is verified.",
-        ...(powerBiStatus ? { powerBiStatus } : {}),
-        ...usage,
-      },
-      503,
-      origin
-    );
-  }
-
-  // Caso 5: Power BI respondeu 500/502/503 explícito e o histórico confirmou
-  // que nenhuma atualização foi iniciada nem está ativa -> seguro estornar.
-  const rolledBack = await rollbackReservedSlot(
-    env,
-    acquired.day_key,
-    acquired.updated_at,
-    Math.floor(nowFn() / 1000)
-  );
-  const usage = buildUsagePayload(rolledBack, dateInfo, dailyLimit);
-
+  // Sem confirmação inequívoca por requestId (ou histórico indisponível/não
+  // atualizado ainda): mantém a vaga reservada e in_progress=1 conservadoramente.
+  const usage = buildUsagePayload(acquired, dateInfo, dailyLimit);
   return jsonResponse(
     {
       success: false,
-      message: "Power BI rejected the refresh request.",
-      powerBiStatus,
-      details: responseText || null,
+      uncertain: true,
+      message:
+        "Could not confirm whether Power BI accepted the refresh request. The slot remains reserved until status is verified.",
+      ...(powerBiStatus ? { powerBiStatus } : {}),
       ...usage,
     },
-    powerBiStatus,
+    503,
     origin
   );
 }
@@ -785,20 +799,36 @@ async function handleRefresh(
     const currentUsage = buildUsagePayload(currentControl, dateInfo, dailyLimit);
 
     if (currentControl && Number(currentControl.in_progress) === 1) {
-      const elapsedSec = nowSec - Number(currentControl.updated_at || 0);
+      // Exclusão mútua atômica no D1: apenas UMA requisição pode assumir a
+      // reconciliação por vez (atualizando updated_at atomicamente), impedindo
+      // renovações concorrentes do refresh token OAuth.
+      const claimed = await claimReconciliationLease(
+        env,
+        currentControl.updated_at,
+        nowSec,
+        reconcileDelaySeconds
+      );
 
-      // Requisição concorrente imediata: não sobrecarrega o Power BI.
-      if (elapsedSec < reconcileDelaySeconds) {
+      if (!claimed) {
+        const latestControl = await readRefreshControl(env);
+        const latestUsage = buildUsagePayload(
+          latestControl || currentControl,
+          dateInfo,
+          dailyLimit
+        );
+
         return jsonResponse(
           {
             success: false,
             message: "A refresh request is already in progress.",
-            ...currentUsage,
+            ...latestUsage,
           },
           409,
           origin
         );
       }
+
+      const claimedUsage = buildUsagePayload(claimed, dateInfo, dailyLimit);
 
       // Verificação ativa do estado real no Power BI antes de qualquer liberação.
       // Nunca libera in_progress apenas por tempo decorrido.
@@ -816,7 +846,7 @@ async function handleRefresh(
             message:
               "Could not verify the current Power BI refresh status.",
             error: error.message,
-            ...currentUsage,
+            ...claimedUsage,
           },
           503,
           origin
@@ -835,7 +865,7 @@ async function handleRefresh(
             success: false,
             message:
               "Could not verify whether the previous Power BI refresh has finished.",
-            ...currentUsage,
+            ...claimedUsage,
           },
           503,
           origin
@@ -847,7 +877,7 @@ async function handleRefresh(
           {
             success: false,
             message: "A Power BI refresh is still in progress.",
-            ...currentUsage,
+            ...claimedUsage,
           },
           409,
           origin
@@ -855,12 +885,30 @@ async function handleRefresh(
       }
 
       // Power BI confirmou que nenhuma atualização está em processamento:
-      // libera in_progress preservando daily_count e tenta adquirir novamente.
-      await releaseInProgressKeepingCount(
+      // libera in_progress preservando daily_count usando o fencing token do lease.
+      const released = await releaseInProgressKeepingCount(
         env,
-        currentControl.updated_at,
+        claimed.updated_at,
         Math.floor(nowFn() / 1000)
       );
+
+      if (!released) {
+        const latestControl = await readRefreshControl(env);
+        const latestUsage = buildUsagePayload(
+          latestControl || claimed,
+          dateInfo,
+          dailyLimit
+        );
+        return jsonResponse(
+          {
+            success: false,
+            message: "A refresh request is already in progress.",
+            ...latestUsage,
+          },
+          409,
+          origin
+        );
+      }
 
       const retryNowMs = nowFn();
       const retryNowSec = Math.floor(retryNowMs / 1000);
@@ -931,7 +979,11 @@ async function handleRefresh(
         acquired.updated_at,
         Math.floor(nowFn() / 1000)
       );
-      const usage = buildUsagePayload(rolledBack, activeDateInfo, dailyLimit);
+      const usage = buildUsagePayload(
+        rolledBack || (await readRefreshControl(env)),
+        activeDateInfo,
+        dailyLimit
+      );
 
       return jsonResponse(
         {
@@ -964,7 +1016,7 @@ async function handleRefresh(
       }
     );
   } catch {
-    // Falha de rede/timeout durante o POST: entrega incerta.
+    // Falha de rede/timeout durante o POST: sem resposta HTTP nem requestId.
     return handleUncertainPowerBiOutcome({
       accessToken,
       acquired,
@@ -976,8 +1028,7 @@ async function handleRefresh(
       nowFn,
       origin,
       powerBiStatus: null,
-      responseText: null,
-      deliveryUncertain: true,
+      requestId: null,
     });
   }
 
@@ -987,6 +1038,8 @@ async function handleRefresh(
   } catch {
     responseText = "";
   }
+
+  const powerBiRequestId = extractPowerBiRequestId(powerBiResponse);
 
   // Aceito pelo Power BI (HTTP 202 / 2xx): mantém daily_count e libera in_progress=0.
   if (powerBiResponse.ok) {
@@ -1006,6 +1059,7 @@ async function handleRefresh(
         success: true,
         message: "Power BI accepted the refresh request.",
         powerBiStatus: powerBiResponse.status,
+        ...(powerBiRequestId ? { requestId: powerBiRequestId } : {}),
         ...usage,
       },
       202,
@@ -1021,7 +1075,11 @@ async function handleRefresh(
       acquired.updated_at,
       Math.floor(nowFn() / 1000)
     );
-    const usage = buildUsagePayload(rolledBack, activeDateInfo, dailyLimit);
+    const usage = buildUsagePayload(
+      rolledBack || (await readRefreshControl(env)),
+      activeDateInfo,
+      dailyLimit
+    );
 
     return jsonResponse(
       {
@@ -1036,7 +1094,8 @@ async function handleRefresh(
     );
   }
 
-  // HTTP 5xx do Power BI (especialmente 504): verifica estado real antes de decidir.
+  // HTTP 5xx do Power BI: resultado incerto -> só confirma aceitação com requestId
+  // correspondente; caso contrário, mantém comportamento conservador.
   return handleUncertainPowerBiOutcome({
     accessToken,
     acquired,
@@ -1048,8 +1107,7 @@ async function handleRefresh(
     nowFn,
     origin,
     powerBiStatus: powerBiResponse.status,
-    responseText,
-    deliveryUncertain: powerBiResponse.status === 504,
+    requestId: powerBiRequestId,
   });
 }
 

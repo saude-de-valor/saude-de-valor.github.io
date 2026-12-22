@@ -7,8 +7,11 @@ import { DatabaseSync } from "node:sqlite";
 
 import {
   DAILY_REFRESH_LIMIT,
+  IN_PROGRESS_RECONCILE_DELAY_SECONDS,
   createWorker,
-  getRecifeDateInfo
+  extractPowerBiRequestId,
+  getRecifeDateInfo,
+  isRefreshMatchingAttempt
 } from "../worker/worker.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -478,17 +481,23 @@ describe("Cloudflare Worker — daily refresh counter & D1 refresh_control", () 
     assert.equal(statusBody.inProgress, true);
   });
 
-  it("7c. confirms acceptance via Power BI history after 504 timeout and keeps in_progress locked while still Unknown", async () => {
+  it("7c. confirms acceptance via Power BI history ONLY when requestId matches and startTime >= attemptStartedAtMs", async () => {
     const db = createTestD1();
     const env = createTestEnv(db);
     const nowMs = Date.parse("2026-12-22T15:00:00Z");
+    const reqId = "9f5e6f8c-1234-4abc-9def-1234567890ab";
 
     const { fetchFn } = createMockUpstreamFetch({
-      onPowerBiPost: () => new Response("Gateway Timeout", { status: 504 }),
+      onPowerBiPost: () =>
+        new Response("Gateway Timeout", {
+          status: 504,
+          headers: { "x-ms-request-id": reqId }
+        }),
       onPowerBiHistory: () =>
         createJsonResponse({
           value: [
             {
+              requestId: reqId.toUpperCase(),
               refreshType: "ViaApi",
               startTime: "2026-12-22T15:00:01.000Z",
               status: "Unknown"
@@ -505,22 +514,28 @@ describe("Cloudflare Worker — daily refresh counter & D1 refresh_control", () 
     const body = await res.json();
     assert.equal(body.success, true);
     assert.equal(body.confirmedViaHistory, true);
+    assert.equal(body.requestId, reqId);
     assert.equal(body.used, 1);
     assert.equal(body.available, 7);
     assert.equal(body.inProgress, true);
   });
 
-  it("7d. rolls back reservation on explicit 503 when Power BI history confirms no refresh was started", async () => {
+  it("7d. stays conservative (keeps slot reserved and in_progress=1) on 5xx without matching requestId", async () => {
     const db = createTestD1();
     const env = createTestEnv(db);
     const nowMs = Date.parse("2026-12-22T15:00:00Z");
 
     const { fetchFn } = createMockUpstreamFetch({
-      onPowerBiPost: () => new Response("Service Unavailable", { status: 503 }),
+      onPowerBiPost: () =>
+        new Response("Service Unavailable", {
+          status: 503,
+          headers: { RequestId: "req-unconfirmed-503" }
+        }),
       onPowerBiHistory: () =>
         createJsonResponse({
           value: [
             {
+              requestId: "req-old-completed",
               refreshType: "ViaApi",
               startTime: "2026-12-22T10:00:00.000Z",
               endTime: "2026-12-22T10:02:00.000Z",
@@ -537,9 +552,306 @@ describe("Cloudflare Worker — daily refresh counter & D1 refresh_control", () 
     assert.equal(res.status, 503);
     const body = await res.json();
     assert.equal(body.success, false);
-    assert.equal(body.used, 0);
-    assert.equal(body.available, 8);
+    assert.equal(body.uncertain, true);
+    assert.equal(body.used, 1);
+    assert.equal(body.available, 7);
+    assert.equal(body.inProgress, true);
+  });
+
+  it("A-01: does not confuse a prior accepted refresh with a second attempt that fails shortly after", async () => {
+    // Unit checks for requestId extraction and strict matching (no retroactive skew)
+    assert.equal(
+      extractPowerBiRequestId(
+        new Response("", { headers: { "x-ms-request-id": "ABC-123" } })
+      ),
+      "abc-123"
+    );
+    assert.equal(
+      extractPowerBiRequestId(
+        new Response("", {
+          headers: {
+            Location: "https://api.powerbi.com/v1.0/myorg/datasets/ds1/refreshes/LOC-999"
+          }
+        })
+      ),
+      "loc-999"
+    );
+
+    const attemptStart = Date.parse("2026-12-22T15:00:10.000Z");
+    assert.equal(
+      isRefreshMatchingAttempt(
+        { requestId: "req-1", startTime: "2026-12-22T15:00:09.999Z" },
+        { attemptStartedAtMs: attemptStart, requestId: "req-1" }
+      ),
+      false
+    );
+    assert.equal(
+      isRefreshMatchingAttempt(
+        { requestId: "req-1", startTime: "2026-12-22T15:00:11.000Z" },
+        { attemptStartedAtMs: attemptStart, requestId: null }
+      ),
+      false
+    );
+    assert.equal(
+      isRefreshMatchingAttempt(
+        { requestId: "req-1", startTime: "2026-12-22T15:00:11.000Z" },
+        { attemptStartedAtMs: attemptStart, requestId: "req-2" }
+      ),
+      false
+    );
+
+    // End-to-end two-request scenario: 1st accepted at T, 2nd fails 5s later (T + 5s)
+    const db = createTestD1();
+    const env = createTestEnv(db);
+    let currentNowMs = Date.parse("2026-12-22T15:00:00.000Z");
+    let postCallNumber = 0;
+
+    const { fetchFn } = createMockUpstreamFetch({
+      onPowerBiPost: () => {
+        postCallNumber += 1;
+        if (postCallNumber === 1) {
+          return new Response("", {
+            status: 202,
+            headers: { "x-ms-request-id": "req-first-accepted" }
+          });
+        }
+        // Second request fails 5 seconds later with 504
+        return new Response("Gateway Timeout", {
+          status: 504,
+          headers: { "x-ms-request-id": "req-second-failed" }
+        });
+      },
+      onPowerBiHistory: () =>
+        createJsonResponse({
+          value: [
+            {
+              requestId: "req-first-accepted",
+              refreshType: "ViaApi",
+              startTime: "2026-12-22T15:00:00.000Z",
+              status: "Unknown"
+            }
+          ]
+        })
+    });
+
+    const worker = createWorker({ fetchFn, nowFn: () => currentNowMs });
+    await authorizeThroughOAuth(worker, env);
+
+    // 1st request succeeds
+    const firstRes = await requestRefresh(worker, env);
+    assert.equal(firstRes.status, 202);
+    const firstBody = await firstRes.json();
+    assert.equal(firstBody.success, true);
+    assert.equal(firstBody.used, 1);
+    assert.equal(firstBody.inProgress, false);
+
+    // 2nd request 5s later (within the old 15s skew window!) fails with 504
+    currentNowMs += 5_000;
+    const secondRes = await requestRefresh(worker, env);
+    assert.equal(secondRes.status, 503);
+    const secondBody = await secondRes.json();
+    assert.equal(secondBody.success, false);
+    assert.equal(secondBody.uncertain, true);
+    assert.equal(secondBody.confirmedViaHistory, undefined);
+    // Conservative: 2nd slot stays reserved and in_progress stays locked
+    assert.equal(secondBody.used, 2);
+    assert.equal(secondBody.available, 6);
+    assert.equal(secondBody.inProgress, true);
+  });
+
+  it("A-02a: enforces atomic mutual exclusion during reconciliation so only one request renews the OAuth refresh token", async () => {
+    const db = createTestD1();
+    const env = createTestEnv(db);
+    let currentNowMs = Date.parse("2026-12-22T15:00:00Z");
+    let tokenRefreshCalls = 0;
+    let historyCalls = 0;
+    let powerBiPostCalls = 0;
+    let releaseTokenRefresh;
+
+    const { fetchFn } = createMockUpstreamFetch({
+      onTokenRefresh: () => {
+        tokenRefreshCalls += 1;
+        return new Promise((resolve) => {
+          releaseTokenRefresh = () =>
+            resolve(
+              createJsonResponse({
+                access_token: "reconciled-access-token",
+                refresh_token: "rotated-once-refresh-token",
+                expires_in: 3600
+              })
+            );
+        });
+      },
+      onPowerBiHistory: () => {
+        historyCalls += 1;
+        return createJsonResponse({
+          value: [
+            {
+              requestId: "req-prev",
+              refreshType: "ViaApi",
+              startTime: "2026-12-22T15:00:00.000Z",
+              endTime: "2026-12-22T15:02:00.000Z",
+              status: "Completed"
+            }
+          ]
+        });
+      },
+      onPowerBiPost: () => {
+        powerBiPostCalls += 1;
+        return new Response("", { status: 202 });
+      }
+    });
+
+    const worker = createWorker({ fetchFn, nowFn: () => currentNowMs });
+    await authorizeThroughOAuth(worker, env);
+
+    // Seed an active in_progress lock from 15:00:00Z
+    db.sqlite
+      .prepare(
+        "INSERT INTO refresh_control (id, day_key, daily_count, in_progress, updated_at) VALUES (1, '2026-12-22', 1, 1, ?)"
+      )
+      .run(Math.floor(currentNowMs / 1000));
+
+    // Advance past reconcile delay (120s) and fire 5 simultaneous requests
+    currentNowMs += 120 * 1000;
+
+    const pending = [
+      requestRefresh(worker, env),
+      requestRefresh(worker, env),
+      requestRefresh(worker, env),
+      requestRefresh(worker, env),
+      requestRefresh(worker, env)
+    ];
+
+    // Wait a tick so all 5 attempt to claim the reconciliation lease
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(tokenRefreshCalls, 1);
+
+    releaseTokenRefresh();
+    const responses = await Promise.all(pending);
+    const statuses = responses.map((r) => r.status).sort((a, b) => a - b);
+
+    assert.deepEqual(statuses, [202, 409, 409, 409, 409]);
+    assert.equal(tokenRefreshCalls, 1);
+    assert.equal(historyCalls, 1);
+    assert.equal(powerBiPostCalls, 1);
+
+    const statusBody = await (await requestStatus(worker, env)).json();
+    assert.equal(statusBody.used, 2);
+    assert.equal(statusBody.available, 6);
+    assert.equal(statusBody.inProgress, false);
+  });
+
+  it("A-02b: keeps lock intact on failed reconciliation and allows later recovery without permanent deadlock", async () => {
+    const db = createTestD1();
+    const env = createTestEnv(db);
+    let currentNowMs = Date.parse("2026-12-22T15:00:00Z");
+    let tokenShouldFail = true;
+    let tokenRefreshCalls = 0;
+
+    const { fetchFn } = createMockUpstreamFetch({
+      onTokenRefresh: () => {
+        tokenRefreshCalls += 1;
+        if (tokenShouldFail) {
+          return createJsonResponse({ error: "temporarily_unavailable" }, 503);
+        }
+        return createJsonResponse({
+          access_token: "recovered-access-token",
+          refresh_token: "recovered-refresh-token",
+          expires_in: 3600
+        });
+      },
+      onPowerBiHistory: () =>
+        createJsonResponse({
+          value: [
+            {
+              requestId: "req-prev",
+              refreshType: "ViaApi",
+              startTime: "2026-12-22T15:00:00.000Z",
+              endTime: "2026-12-22T15:02:00.000Z",
+              status: "Completed"
+            }
+          ]
+        })
+    });
+
+    const worker = createWorker({ fetchFn, nowFn: () => currentNowMs });
+    await authorizeThroughOAuth(worker, env);
+
+    db.sqlite
+      .prepare(
+        "INSERT INTO refresh_control (id, day_key, daily_count, in_progress, updated_at) VALUES (1, '2026-12-22', 1, 1, ?)"
+      )
+      .run(Math.floor(currentNowMs / 1000));
+
+    // At T + 60s, reconciliation claims lease but token renewal fails -> lock MUST stay 1
+    currentNowMs += 60 * 1000;
+    const failedReconcileRes = await requestRefresh(worker, env);
+    assert.equal(failedReconcileRes.status, 503);
+    assert.equal((await failedReconcileRes.json()).inProgress, true);
+    assert.equal(tokenRefreshCalls, 1);
+
+    // At T + 70s (< 30s since failed reconciliation), concurrent retry gets 409 without renewing token
+    currentNowMs += 10 * 1000;
+    const debouncedRes = await requestRefresh(worker, env);
+    assert.equal(debouncedRes.status, 409);
+    assert.equal(tokenRefreshCalls, 1);
+
+    // At T + 100s (>= 30s since failed reconciliation), recovery succeeds cleanly
+    tokenShouldFail = false;
+    currentNowMs += (IN_PROGRESS_RECONCILE_DELAY_SECONDS + 5) * 1000;
+    const recoveredRes = await requestRefresh(worker, env);
+    assert.equal(recoveredRes.status, 202);
+    const recoveredBody = await recoveredRes.json();
+    assert.equal(recoveredBody.success, true);
+    assert.equal(recoveredBody.used, 2);
+    assert.equal(recoveredBody.inProgress, false);
+    assert.equal(tokenRefreshCalls, 2);
+  });
+
+  it("A-02c: reconciliation unlocks in_progress when Power BI finished but still enforces 429 if daily limit (8) was reached", async () => {
+    const db = createTestD1();
+    const env = createTestEnv(db);
+    let currentNowMs = Date.parse("2026-12-22T15:00:00Z");
+    let powerBiPostCalls = 0;
+
+    const { fetchFn } = createMockUpstreamFetch({
+      onPowerBiHistory: () =>
+        createJsonResponse({
+          value: [
+            {
+              requestId: "req-8th",
+              refreshType: "ViaApi",
+              startTime: "2026-12-22T15:00:00.000Z",
+              endTime: "2026-12-22T15:03:00.000Z",
+              status: "Completed"
+            }
+          ]
+        }),
+      onPowerBiPost: () => {
+        powerBiPostCalls += 1;
+        return new Response("", { status: 202 });
+      }
+    });
+
+    const worker = createWorker({ fetchFn, nowFn: () => currentNowMs });
+    await authorizeThroughOAuth(worker, env);
+
+    db.sqlite
+      .prepare(
+        "INSERT INTO refresh_control (id, day_key, daily_count, in_progress, updated_at) VALUES (1, '2026-12-22', 8, 1, ?)"
+      )
+      .run(Math.floor(currentNowMs / 1000));
+
+    currentNowMs += 60 * 1000;
+    const res = await requestRefresh(worker, env);
+    assert.equal(res.status, 429);
+    const body = await res.json();
+    assert.equal(body.success, false);
+    assert.equal(body.used, 8);
+    assert.equal(body.available, 0);
     assert.equal(body.inProgress, false);
+    assert.equal(powerBiPostCalls, 0);
   });
 
   it("7e. never releases in_progress by timeout alone; only unlocks after Power BI confirms completion", async () => {
@@ -593,7 +905,8 @@ describe("Cloudflare Worker — daily refresh counter & D1 refresh_control", () 
     assert.equal(stillRunningBody.used, 1);
     assert.equal(powerBiPostCount, 0);
 
-    // If Power BI status verification fails -> MUST NOT unlock!
+    // If Power BI status verification fails after the next reconcile interval -> MUST NOT unlock!
+    currentNowMs += (IN_PROGRESS_RECONCILE_DELAY_SECONDS + 1) * 1000;
     historyShouldFail = true;
     const unverifiedRes = await requestRefresh(worker, env);
     assert.equal(unverifiedRes.status, 503);
@@ -601,6 +914,7 @@ describe("Cloudflare Worker — daily refresh counter & D1 refresh_control", () 
     assert.equal(powerBiPostCount, 0);
 
     // Once Power BI explicitly confirms Completed -> unlocks keeping prior count (1) and executes new refresh (2)
+    currentNowMs += (IN_PROGRESS_RECONCILE_DELAY_SECONDS + 1) * 1000;
     historyShouldFail = false;
     powerBiHistoryStatus = "Completed";
     const nextRes = await requestRefresh(worker, env);
@@ -653,5 +967,26 @@ describe("Cloudflare Worker — daily refresh counter & D1 refresh_control", () 
       env
     );
     assert.equal(foreignOriginRes.headers.get("Access-Control-Allow-Origin"), null);
+  });
+
+  it("C-01 & A-03: preserves dashboard vars in wrangler.toml and restricts GitHub Pages workflow to frontend assets", () => {
+    const wranglerToml = fs.readFileSync(
+      path.resolve(__dirname, "..", "worker", "wrangler.toml"),
+      "utf8"
+    );
+    assert.match(wranglerToml, /^keep_vars\s*=\s*true\b/m);
+    assert.match(wranglerToml, /binding\s*=\s*"DB"/);
+    assert.match(wranglerToml, /database_name\s*=\s*"saude-de-valor-refresh-db"/);
+
+    const workflowYaml = fs.readFileSync(
+      path.resolve(__dirname, "..", ".github", "workflows", "deploy-pages.yml"),
+      "utf8"
+    );
+    assert.match(workflowYaml, /cp index\.html _site\//);
+    assert.match(workflowYaml, /cp favicon\.png _site\//);
+    assert.match(workflowYaml, /cp -R css _site\/css/);
+    assert.match(workflowYaml, /cp -R js _site\/js/);
+    assert.match(workflowYaml, /test ! -e _site\/worker/);
+    assert.match(workflowYaml, /path:\s*_site/);
   });
 });

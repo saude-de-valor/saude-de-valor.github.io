@@ -1,0 +1,66 @@
+name: Deploy GitHub Pages (Frontend Only)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Assemble frontend-only artifact
+        run: |
+          rm -rf _site
+          mkdir -p _site
+          cp index.html _site/
+          cp favicon.png _site/
+          cp .nojekyll _site/
+          cp -R css _site/css
+          cp -R js _site/js
+
+      - name: Verify worker and non-frontend files are excluded
+        run: |
+          test ! -e _site/worker
+          test ! -e _site/tests
+          test ! -e _site/package.json
+          test ! -e _site/README.md
+          test ! -e _site/.github
+          test -f _site/index.html
+          test -f _site/favicon.png
+          test -f _site/.nojekyll
+          test -d _site/css
+          test -d _site/js
+          find _site -maxdepth 3 -type f | sort
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

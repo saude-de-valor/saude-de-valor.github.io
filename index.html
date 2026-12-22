@@ -14,6 +14,23 @@
       <span class="toolbar-title">Saúde de Valor</span>
     </div>
     <div class="toolbar-actions">
+      <div id="refresh-quota" class="refresh-quota" data-state="normal" hidden>
+        <div class="refresh-quota-summary">
+          <span id="refresh-quota-available" class="refresh-quota-available"></span>
+          <span class="refresh-quota-separator" aria-hidden="true">·</span>
+          <span id="refresh-quota-used" class="refresh-quota-used"></span>
+        </div>
+        <div
+          id="refresh-quota-bar"
+          class="refresh-quota-bar"
+          role="progressbar"
+          aria-label="Utilização diária de atualizações"
+          aria-valuemin="0"
+          aria-valuemax="8"
+          aria-valuenow="0">
+          <span id="refresh-quota-fill" class="refresh-quota-fill"></span>
+        </div>
+      </div>
       <div class="toolbar-buttons">
         <button id="refresh-button" type="button" class="refresh-button" data-state="idle">
           <span class="refresh-spinner" aria-hidden="true"></span>

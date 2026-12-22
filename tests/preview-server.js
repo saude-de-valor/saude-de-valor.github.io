@@ -27,7 +27,7 @@ const LOCAL_MOCK_SNIPPET = `
   const params = new URLSearchParams(window.location.search);
   let mockUsed = Number.isFinite(Number(params.get("used"))) && params.has("used")
     ? Math.max(0, Math.min(DAILY_LIMIT, Number(params.get("used"))))
-    : 3;
+    : 2;
   let mockStatusUnavailable = params.get("status") === "unavailable";
   const hideMockPanel = params.get("panel") === "hidden";
 
@@ -186,7 +186,7 @@ const LOCAL_MOCK_SNIPPET = `
     }
 
     const presets = [
-      { label: "Normal (5/8)", href: "/?used=3" },
+      { label: "Normal (6/8)", href: "/?used=2" },
       { label: "Aviso (2/8)", href: "/?used=6" },
       { label: "Esgotado (0/8)", href: "/?used=8" },
       { label: "Worker fora", href: "/?status=unavailable" }

@@ -155,13 +155,7 @@ function setupApp(fetchFn) {
   const statusCloseButton = createMockElement("×", true);
   const reloadButton = createMockElement("Recarregar relatório", true);
   const quotaElement = createMockElement("", true);
-  const quotaAvailableElement = createMockElement("", false);
-  const quotaSeparatorElement = createMockElement("·", false);
-  const quotaUsedElement = createMockElement("", false);
-  const quotaMetaElement = createMockElement("", false);
-  const quotaBarElement = createMockElement("", false);
-  const quotaFillElement = createMockElement("", false);
-  const quotaResetElement = createMockElement("", false);
+  const quotaTextElement = createMockElement("", false);
   const reportFrame = createMockIframe();
   const documentObj = createMockDocument("visible");
   const timers = createMockTimers();
@@ -175,13 +169,7 @@ function setupApp(fetchFn) {
     reportFrame,
     labelElement: label,
     quotaElement,
-    quotaAvailableElement,
-    quotaSeparatorElement,
-    quotaUsedElement,
-    quotaMetaElement,
-    quotaBarElement,
-    quotaFillElement,
-    quotaResetElement,
+    quotaTextElement,
     documentObj,
     fetchFn,
     setTimeoutFn: timers.setTimeoutFn,
@@ -196,13 +184,7 @@ function setupApp(fetchFn) {
     statusCloseButton,
     reloadButton,
     quotaElement,
-    quotaAvailableElement,
-    quotaSeparatorElement,
-    quotaUsedElement,
-    quotaMetaElement,
-    quotaBarElement,
-    quotaFillElement,
-    quotaResetElement,
+    quotaTextElement,
     reportFrame,
     documentObj,
     timers,
@@ -405,7 +387,10 @@ describe("main.js integration & HTML structure (mocked)", () => {
     assert.equal((html.match(/<iframe\b/g) || []).length, 1);
     assert.ok(html.includes(`src="${ORIGINAL_REPORT_URL}"`));
     assert.match(html, /Solicitar atualização/);
-    assert.match(html, /id="refresh-quota-reset"/);
+    assert.match(html, /id="refresh-quota-text"/);
+    assert.match(html, /id="refresh-quota"[^>]*role="status"/);
+    assert.doesNotMatch(html, /role="progressbar"/);
+    assert.doesNotMatch(html, /id="refresh-quota-bar"/);
     assert.doesNotMatch(apiSource, /mock|simulate|debug/i);
     assert.doesNotMatch(mainSource, /mock|simulate|debug/i);
   });
@@ -469,14 +454,13 @@ describe("main.js integration & HTML structure (mocked)", () => {
     assert.equal(button.disabled, false);
   });
 
-  it("displays daily usage counter with requests terminology and inline renewal time, updates after refresh and status re-check, and blocks when limit is reached", async () => {
+  it("displays minimalist single-line daily quota across normal, warning, and exhausted states with accessible announcements", async () => {
     const html = fs.readFileSync(htmlPath, "utf8");
     assert.match(html, /id="refresh-quota"/);
-    assert.match(html, /id="refresh-quota-available"/);
-    assert.match(html, /id="refresh-quota-used"/);
-    assert.match(html, /id="refresh-quota-bar"/);
-    assert.match(html, /id="refresh-quota-fill"/);
-    assert.match(html, /id="refresh-quota-reset"/);
+    assert.match(html, /id="refresh-quota-text"/);
+    assert.match(html, /aria-live="polite"/);
+    assert.match(html, /aria-atomic="true"/);
+    assert.doesNotMatch(html, /role="progressbar"/);
 
     assert.equal(
       formatNextResetLabel("2026-12-23T00:00:00-03:00"),
@@ -490,30 +474,27 @@ describe("main.js integration & HTML structure (mocked)", () => {
       formatLimitReachedMessage("2026-12-23T00:00:00-03:00"),
       "Limite diário de solicitações atingido. Nova cota disponível às 00:00 de 23/12 (horário de Recife)."
     );
-    assert.equal(
-      buildQuotaDisplay({
-        dailyLimit: 8,
-        used: 7,
-        available: 1,
-        nextResetAt: "2026-12-23T00:00:00-03:00"
-      }).availableText,
-      "1 solicitação disponível"
-    );
+
+    const singularWarning = buildQuotaDisplay({
+      dailyLimit: 8,
+      used: 7,
+      available: 1,
+      nextResetAt: "2026-12-23T00:00:00-03:00"
+    });
+    assert.equal(singularWarning.state, "warning");
+    assert.equal(singularWarning.text, "1 de 8 disponível");
+    assert.match(singularWarning.ariaLabel, /^1 de 8 disponível\./);
 
     let statusCallCount = 0;
     let postCallCount = 0;
-    let serverUsed = 3;
+    let serverUsed = 2;
 
     const {
       button,
       statusElement,
       statusTextElement,
       quotaElement,
-      quotaAvailableElement,
-      quotaUsedElement,
-      quotaBarElement,
-      quotaFillElement,
-      quotaResetElement,
+      quotaTextElement,
       controller
     } = setupApp(async (url, options) => {
       if (url === STATUS_ENDPOINT && options.method === "GET") {
@@ -548,39 +529,41 @@ describe("main.js integration & HTML structure (mocked)", () => {
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    // Initial status check displays 5 available / 3 of 8 used + visible reset time
+    // Normal state: only "6 de 8 disponíveis"
     await controller.initialize();
     assert.equal(statusCallCount, 1);
     assert.equal(quotaElement.hidden, false);
     assert.equal(quotaElement.dataset.state, "normal");
-    assert.equal(quotaAvailableElement.textContent, "5 solicitações disponíveis");
-    assert.equal(quotaUsedElement.textContent, "3/8 usadas");
-    assert.equal(quotaResetElement.textContent, "Renova às 00:00 (Recife)");
-    assert.equal(quotaResetElement.hidden, false);
-    assert.equal(quotaBarElement.getAttribute("aria-valuenow"), "3");
-    assert.equal(quotaBarElement.getAttribute("aria-valuemax"), "8");
-    assert.equal(quotaFillElement.style.width, "38%");
+    assert.equal(quotaTextElement.textContent, "6 de 8 disponíveis");
+    assert.match(quotaElement.getAttribute("aria-label"), /^6 de 8 disponíveis\./);
     assert.equal(button.disabled, false);
     assert.equal(button.getAttribute("aria-describedby"), null);
 
-    // After refresh accepted, counter updates immediately to 4 available / 4 of 8 used
+    // After refresh accepted, counter updates immediately to "5 de 8 disponíveis"
     await button.click();
     assert.equal(postCallCount, 1);
-    assert.equal(quotaAvailableElement.textContent, "4 solicitações disponíveis");
-    assert.equal(quotaUsedElement.textContent, "4/8 usadas");
-    assert.equal(quotaBarElement.getAttribute("aria-valuenow"), "4");
-    assert.equal(quotaFillElement.style.width, "50%");
+    assert.equal(quotaElement.dataset.state, "normal");
+    assert.equal(quotaTextElement.textContent, "5 de 8 disponíveis");
 
-    // Re-checking status reflects server-side updates (limit reached = 8/8)
-    serverUsed = 8;
+    // Warning state (available <= 2): preserves exact threshold and same text format
+    serverUsed = 6;
     await controller.refreshStatus();
     assert.equal(statusCallCount, 2);
+    assert.equal(quotaElement.dataset.state, "warning");
+    assert.equal(quotaTextElement.textContent, "2 de 8 disponíveis");
+    assert.match(quotaElement.getAttribute("aria-label"), /^2 de 8 disponíveis\..*Atenção/i);
+    assert.equal(button.disabled, false);
+
+    // Exhausted state (0 available): shows inline renewal time in Recife timezone
+    serverUsed = 8;
+    await controller.refreshStatus();
+    assert.equal(statusCallCount, 3);
     assert.equal(quotaElement.dataset.state, "exhausted");
-    assert.equal(quotaAvailableElement.textContent, UI_MESSAGES.limitReachedBadge);
-    assert.equal(quotaUsedElement.textContent, "8/8 usadas");
-    assert.equal(quotaResetElement.textContent, "Renova às 00:00 (Recife)");
-    assert.equal(quotaBarElement.getAttribute("aria-valuenow"), "8");
-    assert.equal(quotaFillElement.style.width, "100%");
+    assert.equal(quotaTextElement.textContent, "0 disponíveis · Renova às 00:00 (Recife)");
+    assert.match(
+      quotaElement.getAttribute("aria-label"),
+      /^0 disponíveis · Renova às 00:00 \(Recife\)\./
+    );
     assert.equal(button.disabled, true);
     assert.equal(button.dataset.state, "limit-reached");
     assert.equal(button.getAttribute("aria-describedby"), "refresh-quota");
@@ -600,19 +583,14 @@ describe("main.js integration & HTML structure (mocked)", () => {
     assert.equal(statusElement.getAttribute("aria-live"), "assertive");
   });
 
-  it("shows a single polite warning and neutral unavailable badge without fictional numbers when Worker status fails", async () => {
+  it("shows a single polite warning and 'Serviço indisponível' without fictional numbers when Worker status fails", async () => {
     let statusCalls = 0;
     const {
       button,
       statusElement,
       statusTextElement,
       quotaElement,
-      quotaAvailableElement,
-      quotaSeparatorElement,
-      quotaUsedElement,
-      quotaMetaElement,
-      quotaBarElement,
-      quotaResetElement,
+      quotaTextElement,
       timers,
       controller
     } = setupApp(async () => {
@@ -624,13 +602,9 @@ describe("main.js integration & HTML structure (mocked)", () => {
     assert.equal(statusCalls, 1);
     assert.equal(quotaElement.hidden, false);
     assert.equal(quotaElement.dataset.state, "unavailable");
-    assert.equal(quotaAvailableElement.textContent, UI_MESSAGES.quotaUnavailableBadge);
-    assert.equal(quotaSeparatorElement.hidden, true);
-    assert.equal(quotaUsedElement.textContent, "");
-    assert.equal(quotaUsedElement.hidden, true);
-    assert.equal(quotaMetaElement.hidden, true);
-    assert.equal(quotaBarElement.hidden, true);
-    assert.equal(quotaResetElement.hidden, true);
+    assert.equal(quotaTextElement.textContent, "Serviço indisponível");
+    assert.doesNotMatch(quotaTextElement.textContent, /\d/);
+    assert.match(quotaElement.getAttribute("aria-label"), /^Serviço indisponível\./);
     assert.equal(button.disabled, false);
 
     assert.equal(statusElement.hidden, false);
@@ -659,8 +633,7 @@ describe("main.js integration & HTML structure (mocked)", () => {
       button,
       statusElement,
       quotaElement,
-      quotaAvailableElement,
-      quotaUsedElement,
+      quotaTextElement,
       documentObj,
       controller
     } = setupApp(async (url, options) => {
@@ -684,6 +657,7 @@ describe("main.js integration & HTML structure (mocked)", () => {
     assert.equal(button.disabled, true);
     assert.equal(button.dataset.state, "limit-reached");
     assert.equal(quotaElement.dataset.state, "exhausted");
+    assert.equal(quotaTextElement.textContent, "0 disponíveis · Renova às 00:00 (Recife)");
     assert.equal(statusElement.hidden, false);
 
     // Tab becomes hidden -> should NOT query /api/status
@@ -701,8 +675,7 @@ describe("main.js integration & HTML structure (mocked)", () => {
     assert.equal(button.dataset.state, "idle");
     assert.equal(button.getAttribute("aria-describedby"), null);
     assert.equal(quotaElement.dataset.state, "normal");
-    assert.equal(quotaAvailableElement.textContent, "8 solicitações disponíveis");
-    assert.equal(quotaUsedElement.textContent, "0/8 usadas");
+    assert.equal(quotaTextElement.textContent, "8 de 8 disponíveis");
     assert.equal(statusElement.hidden, true);
   });
 });

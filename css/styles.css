@@ -61,26 +61,20 @@ body {
   text-overflow: ellipsis;
 }
 
-.toolbar-actions {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 0.625rem;
-  flex-shrink: 0;
-  margin-left: auto;
-}
-
 .refresh-quota {
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  gap: 0.25rem;
-  min-height: 2.25rem;
-  padding: 0.3rem 0.68rem;
-  border-radius: 6px;
-  border: 1px solid #354732;
-  background-color: #f3f6f1;
+  display: inline-flex;
+  align-items: center;
+  margin-left: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background-color: transparent;
   color: #182518;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  line-height: 1.25;
+  white-space: nowrap;
+  cursor: default;
   transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
@@ -88,63 +82,17 @@ body {
   display: none;
 }
 
-.refresh-quota-summary {
-  display: flex;
-  align-items: baseline;
-  gap: 0.35rem;
-  font-size: 0.75rem;
-  line-height: 1.2;
-  white-space: nowrap;
+.refresh-quota-text {
+  display: inline;
 }
 
-.refresh-quota-available {
-  font-weight: 700;
-}
-
-.refresh-quota-separator,
-.refresh-quota-used {
-  color: #2f402d;
-  font-weight: 500;
-}
-
-.refresh-quota-separator[hidden],
-.refresh-quota-used[hidden],
-.refresh-quota-meta[hidden],
-.refresh-quota-bar[hidden],
-.refresh-quota-reset[hidden] {
-  display: none;
-}
-
-.refresh-quota-meta {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-}
-
-.refresh-quota-bar {
-  flex: 1 1 4.25rem;
-  min-width: 3.5rem;
-  height: 5px;
+.refresh-quota[data-state="warning"],
+.refresh-quota[data-state="exhausted"],
+.refresh-quota[data-state="unavailable"] {
+  min-height: 1.75rem;
+  padding: 0.2rem 0.65rem;
   border-radius: 999px;
-  background-color: #d3ddd0;
-  overflow: hidden;
-}
-
-.refresh-quota-fill {
-  display: block;
-  height: 100%;
-  width: 0%;
-  border-radius: 999px;
-  background-color: #3b5336;
-  transition: width 0.2s ease, background-color 0.2s ease;
-}
-
-.refresh-quota-reset {
-  flex: 0 0 auto;
-  font-size: 0.6875rem;
-  line-height: 1.15;
-  color: #2f402d;
-  white-space: nowrap;
+  border: 1px solid transparent;
 }
 
 .refresh-quota[data-state="warning"] {
@@ -153,38 +101,10 @@ body {
   color: #78350f;
 }
 
-.refresh-quota[data-state="warning"] .refresh-quota-separator,
-.refresh-quota[data-state="warning"] .refresh-quota-used,
-.refresh-quota[data-state="warning"] .refresh-quota-reset {
-  color: #78350f;
-}
-
-.refresh-quota[data-state="warning"] .refresh-quota-bar {
-  background-color: #fde68a;
-}
-
-.refresh-quota[data-state="warning"] .refresh-quota-fill {
-  background-color: #b45309;
-}
-
 .refresh-quota[data-state="exhausted"] {
   border-color: #b91c1c;
   background-color: #fee2e2;
   color: #991b1b;
-}
-
-.refresh-quota[data-state="exhausted"] .refresh-quota-separator,
-.refresh-quota[data-state="exhausted"] .refresh-quota-used,
-.refresh-quota[data-state="exhausted"] .refresh-quota-reset {
-  color: #7f1d1d;
-}
-
-.refresh-quota[data-state="exhausted"] .refresh-quota-bar {
-  background-color: #fecaca;
-}
-
-.refresh-quota[data-state="exhausted"] .refresh-quota-fill {
-  background-color: #b91c1c;
 }
 
 .refresh-quota[data-state="unavailable"] {
@@ -289,6 +209,11 @@ body {
   align-items: center;
   gap: 0.5rem;
   flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.refresh-quota[hidden] + .toolbar-buttons {
+  margin-left: auto;
 }
 
 .refresh-button {
@@ -444,11 +369,6 @@ main {
     flex-wrap: wrap;
   }
 
-  .toolbar-actions {
-    gap: 0.5rem;
-    flex-wrap: wrap;
-  }
-
   /* Anchor toast at bottom on tablet/narrow screens so it never overlaps a wrapped toolbar. */
   .refresh-status {
     top: auto;
@@ -463,33 +383,28 @@ main {
 }
 
 @media (max-width: 640px) {
+  .toolbar {
+    row-gap: 0.45rem;
+    column-gap: 0.5rem;
+  }
+
   .toolbar-title {
     font-size: 0.875rem;
   }
 
-  .toolbar-actions {
-    width: 100%;
-    justify-content: space-between;
-    margin-left: 0;
-    gap: 0.45rem;
-  }
-
   .refresh-quota {
-    flex: 1 1 100%;
-    padding: 0.3rem 0.6rem;
-  }
-
-  .refresh-quota-summary {
+    margin-left: 0;
     font-size: 0.75rem;
-    justify-content: space-between;
   }
 
-  .refresh-quota-separator {
-    display: none;
+  .refresh-quota[data-state="exhausted"] {
+    white-space: normal;
   }
 
-  .toolbar-buttons {
+  .toolbar-buttons,
+  .refresh-quota[hidden] + .toolbar-buttons {
     width: 100%;
+    margin-left: 0;
   }
 
   .refresh-button,
@@ -511,8 +426,7 @@ main {
   .refresh-button,
   .reload-button,
   .refresh-status-close,
-  .refresh-quota,
-  .refresh-quota-fill {
+  .refresh-quota {
     transition: none;
   }
 

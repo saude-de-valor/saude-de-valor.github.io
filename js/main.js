@@ -13,7 +13,7 @@ export const UI_MESSAGES = {
   statusUnavailable:
     "Não foi possível consultar o serviço de atualização. Tente novamente em instantes.",
   quotaUnavailableBadge: "Serviço indisponível",
-  limitReachedBadge: "Limite diário atingido"
+  limitReachedBadge: "0 disponíveis"
 };
 
 /**
@@ -38,8 +38,8 @@ export function formatNextResetLabel(nextResetAt) {
 }
 
 /**
- * Formats a compact renewal label for inline display in desktop and mobile toolbars
- * (e.g. "Renova às 00:00 (Recife)").
+ * Formats a compact renewal label with America/Recife reference for inline display
+ * when the daily limit is exhausted (e.g. "Renova às 00:00 (Recife)").
  *
  * @param {string | null | undefined} nextResetAt
  * @returns {string | null}
@@ -73,7 +73,8 @@ export function formatLimitReachedMessage(nextResetAt) {
 }
 
 /**
- * Computes UI display labels, progress percentage, and state from usage metrics.
+ * Computes concise single-line UI display text, ARIA label, tooltip, and state
+ * from daily usage metrics returned by the Worker.
  *
  * @param {{
  *   dailyLimit: number,
@@ -83,16 +84,14 @@ export function formatLimitReachedMessage(nextResetAt) {
  * }} usage
  */
 export function buildQuotaDisplay(usage) {
-  const percentage = Math.min(
-    100,
-    Math.max(0, Math.round((usage.used / usage.dailyLimit) * 100))
-  );
   const isLimitReached = usage.available <= 0;
   const resetLabel = formatNextResetLabel(usage.nextResetAt);
-  const shortResetText = formatShortResetLabel(usage.nextResetAt) || "";
-  const usedText = `${usage.used}/${usage.dailyLimit} usadas`;
+  const shortResetText = formatShortResetLabel(usage.nextResetAt);
 
   if (isLimitReached) {
+    const text = shortResetText
+      ? `${UI_MESSAGES.limitReachedBadge} · ${shortResetText}`
+      : UI_MESSAGES.limitReachedBadge;
     const tooltip = resetLabel
       ? `Limite diário de ${usage.dailyLimit} solicitações atingido. Próxima renovação às ${resetLabel}.`
       : `Limite diário de ${usage.dailyLimit} solicitações atingido.`;
@@ -100,30 +99,30 @@ export function buildQuotaDisplay(usage) {
     return {
       state: "exhausted",
       isLimitReached: true,
-      percentage,
-      availableText: UI_MESSAGES.limitReachedBadge,
-      usedText,
-      resetText: shortResetText,
+      text,
+      ariaLabel: `${text}. Limite diário de atualizações atingido.`,
       tooltip
     };
   }
 
-  const availableText =
-    usage.available === 1
-      ? "1 solicitação disponível"
-      : `${usage.available} solicitações disponíveis`;
   const state = usage.available <= 2 ? "warning" : "normal";
+  const text =
+    usage.available === 1
+      ? `1 de ${usage.dailyLimit} disponível`
+      : `${usage.available} de ${usage.dailyLimit} disponíveis`;
   const tooltip = resetLabel
     ? `${usage.available} de ${usage.dailyLimit} solicitações disponíveis hoje. Próxima renovação às ${resetLabel}.`
     : `${usage.available} de ${usage.dailyLimit} solicitações disponíveis hoje.`;
+  const ariaLabel =
+    state === "warning"
+      ? `${text}. Atenção: poucas solicitações de atualização restantes hoje.`
+      : `${text}. Solicitações de atualização hoje.`;
 
   return {
     state,
     isLimitReached: false,
-    percentage,
-    availableText,
-    usedText,
-    resetText: shortResetText,
+    text,
+    ariaLabel,
     tooltip
   };
 }
@@ -141,13 +140,7 @@ export function buildQuotaDisplay(usage) {
  * @param {HTMLIFrameElement | null} [options.reportFrame]
  * @param {HTMLElement | null} [options.labelElement]
  * @param {HTMLElement | null} [options.quotaElement]
- * @param {HTMLElement | null} [options.quotaAvailableElement]
- * @param {HTMLElement | null} [options.quotaSeparatorElement]
- * @param {HTMLElement | null} [options.quotaUsedElement]
- * @param {HTMLElement | null} [options.quotaMetaElement]
- * @param {HTMLElement | null} [options.quotaBarElement]
- * @param {HTMLElement | null} [options.quotaFillElement]
- * @param {HTMLElement | null} [options.quotaResetElement]
+ * @param {HTMLElement | null} [options.quotaTextElement]
  * @param {Document | null} [options.documentObj]
  * @param {typeof fetch} [options.fetchFn]
  * @param {typeof setTimeout} [options.setTimeoutFn]
@@ -162,13 +155,7 @@ export function createAppController({
   reportFrame = null,
   labelElement = null,
   quotaElement = null,
-  quotaAvailableElement = null,
-  quotaSeparatorElement = null,
-  quotaUsedElement = null,
-  quotaMetaElement = null,
-  quotaBarElement = null,
-  quotaFillElement = null,
-  quotaResetElement = null,
+  quotaTextElement = null,
   documentObj = typeof document !== "undefined" ? document : null,
   fetchFn,
   setTimeoutFn,
@@ -176,27 +163,9 @@ export function createAppController({
 }) {
   const httpFetch = fetchFn || globalThis.fetch.bind(globalThis);
   const buttonLabel = labelElement || button.querySelector(".refresh-button-label");
-  const resolvedQuotaAvailable =
-    quotaAvailableElement ||
-    (quotaElement ? quotaElement.querySelector(".refresh-quota-available") : null);
-  const resolvedQuotaSeparator =
-    quotaSeparatorElement ||
-    (quotaElement ? quotaElement.querySelector(".refresh-quota-separator") : null);
-  const resolvedQuotaUsed =
-    quotaUsedElement ||
-    (quotaElement ? quotaElement.querySelector(".refresh-quota-used") : null);
-  const resolvedQuotaMeta =
-    quotaMetaElement ||
-    (quotaElement ? quotaElement.querySelector(".refresh-quota-meta") : null);
-  const resolvedQuotaBar =
-    quotaBarElement ||
-    (quotaElement ? quotaElement.querySelector(".refresh-quota-bar") : null);
-  const resolvedQuotaFill =
-    quotaFillElement ||
-    (quotaElement ? quotaElement.querySelector(".refresh-quota-fill") : null);
-  const resolvedQuotaReset =
-    quotaResetElement ||
-    (quotaElement ? quotaElement.querySelector(".refresh-quota-reset") : null);
+  const resolvedQuotaText =
+    quotaTextElement ||
+    (quotaElement ? quotaElement.querySelector(".refresh-quota-text") : null);
 
   const originalReportUrl = reportFrame
     ? reportFrame.getAttribute("src") || reportFrame.src || ""
@@ -249,26 +218,15 @@ export function createAppController({
     quotaElement.hidden = false;
     quotaElement.dataset.state = "unavailable";
     quotaElement.setAttribute("title", UI_MESSAGES.statusUnavailable);
+    quotaElement.setAttribute(
+      "aria-label",
+      `${UI_MESSAGES.quotaUnavailableBadge}. ${UI_MESSAGES.statusUnavailable}`
+    );
 
-    if (resolvedQuotaAvailable) {
-      resolvedQuotaAvailable.textContent = UI_MESSAGES.quotaUnavailableBadge;
-    }
-    if (resolvedQuotaSeparator) {
-      resolvedQuotaSeparator.hidden = true;
-    }
-    if (resolvedQuotaUsed) {
-      resolvedQuotaUsed.textContent = "";
-      resolvedQuotaUsed.hidden = true;
-    }
-    if (resolvedQuotaMeta) {
-      resolvedQuotaMeta.hidden = true;
-    }
-    if (resolvedQuotaBar) {
-      resolvedQuotaBar.hidden = true;
-    }
-    if (resolvedQuotaReset) {
-      resolvedQuotaReset.textContent = "";
-      resolvedQuotaReset.hidden = true;
+    if (resolvedQuotaText) {
+      resolvedQuotaText.textContent = UI_MESSAGES.quotaUnavailableBadge;
+    } else {
+      quotaElement.textContent = UI_MESSAGES.quotaUnavailableBadge;
     }
   }
 
@@ -284,44 +242,13 @@ export function createAppController({
       quotaElement.hidden = false;
       quotaElement.dataset.state = display.state;
       quotaElement.setAttribute("title", display.tooltip);
+      quotaElement.setAttribute("aria-label", display.ariaLabel);
     }
 
-    if (resolvedQuotaAvailable) {
-      resolvedQuotaAvailable.textContent = display.availableText;
-    }
-
-    if (resolvedQuotaSeparator) {
-      resolvedQuotaSeparator.hidden = false;
-    }
-
-    if (resolvedQuotaUsed) {
-      resolvedQuotaUsed.textContent = display.usedText;
-      resolvedQuotaUsed.hidden = false;
-    }
-
-    if (resolvedQuotaMeta) {
-      resolvedQuotaMeta.hidden = false;
-    }
-
-    if (resolvedQuotaBar) {
-      resolvedQuotaBar.hidden = false;
-      resolvedQuotaBar.setAttribute("aria-valuemax", String(usage.dailyLimit));
-      resolvedQuotaBar.setAttribute("aria-valuenow", String(usage.used));
-      resolvedQuotaBar.setAttribute(
-        "aria-valuetext",
-        display.resetText
-          ? `${display.availableText}, ${display.usedText}. ${display.resetText}`
-          : `${display.availableText}, ${display.usedText}`
-      );
-    }
-
-    if (resolvedQuotaFill && resolvedQuotaFill.style) {
-      resolvedQuotaFill.style.width = `${display.percentage}%`;
-    }
-
-    if (resolvedQuotaReset) {
-      resolvedQuotaReset.textContent = display.resetText;
-      resolvedQuotaReset.hidden = !display.resetText;
+    if (resolvedQuotaText) {
+      resolvedQuotaText.textContent = display.text;
+    } else if (quotaElement) {
+      quotaElement.textContent = display.text;
     }
 
     if (!isRequestInFlight) {
@@ -563,13 +490,7 @@ export function bootstrap() {
   const reloadButton = document.getElementById("reload-button");
   const reportFrame = document.getElementById("report-frame");
   const quotaElement = document.getElementById("refresh-quota");
-  const quotaAvailableElement = document.getElementById("refresh-quota-available");
-  const quotaSeparatorElement = document.getElementById("refresh-quota-separator");
-  const quotaUsedElement = document.getElementById("refresh-quota-used");
-  const quotaMetaElement = document.getElementById("refresh-quota-meta");
-  const quotaBarElement = document.getElementById("refresh-quota-bar");
-  const quotaFillElement = document.getElementById("refresh-quota-fill");
-  const quotaResetElement = document.getElementById("refresh-quota-reset");
+  const quotaTextElement = document.getElementById("refresh-quota-text");
 
   if (!button || !statusElement) {
     return null;
@@ -585,13 +506,7 @@ export function bootstrap() {
     reloadButton,
     reportFrame,
     quotaElement,
-    quotaAvailableElement,
-    quotaSeparatorElement,
-    quotaUsedElement,
-    quotaMetaElement,
-    quotaBarElement,
-    quotaFillElement,
-    quotaResetElement
+    quotaTextElement
   });
 
   controller.initialize();
